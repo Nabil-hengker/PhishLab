@@ -1,148 +1,96 @@
+import os
+import logging
+import base64
+import urllib.parse
+from datetime import datetime
 from flask import Flask, request, jsonify, render_template
+from dotenv import load_dotenv
 import Levenshtein
 import requests
 import whois
 import tldextract
-import urllib.parse
-import base64
-from datetime import datetime
 
+# --- KONFIGURASI ---
+load_dotenv()
 app = Flask(__name__)
+VT_API_KEY = os.getenv("VT_API_KEY")
 
-# =====================================================================
-# MASUKKAN API KEY VIRUSTOTAL ANDA DI SINI
-# Dapatkan gratis di: https://www.virustotal.com/gui/user/username/apikey
-VT_API_KEY = "92c74b0bee2616242e6f1b8e7b69cf8f8eb681d40c15659275d1cb14e8d3519f"
-# =====================================================================
+# Logging Setup
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
-AUTOMATED_SAFE_DOMAINS = [
-    "google.com", "facebook.com", "instagram.com", "youtube.com", "whatsapp.com",
-    "klikbca.com", "bca.co.id", "bni.co.id", "bri.co.id", "bankmandiri.co.id",
-    "tokopedia.com", "shopee.co.id", "gojek.com", "dana.id", "ovo.id", "apple.com"
-]
+# Daftar domain aman wajib
+SAFE_DOMAINS = ["google.com", "facebook.com", "instagram.com", "klikbca.com", "bni.co.id", "tokopedia.com"]
 
-def fetch_top_domains():
-    """Update database domain lapis pertama"""
-    global AUTOMATED_SAFE_DOMAINS
-    try:
-        url = "https://raw.githubusercontent.com/tb0hdan/domains/master/top1000"
-        response = requests.get(url, timeout=5)
-        if response.status_code == 200:
-            fetched_domains = [line.strip().lower() for line in response.text.splitlines() if line.strip()]
-            AUTOMATED_SAFE_DOMAINS.extend(fetched_domains)
-            print(f"[*] Berhasil memuat total {len(AUTOMATED_SAFE_DOMAINS)} domain aman.")
-    except Exception:
-        print("[!] Gagal terhubung ke GitHub. Menggunakan list wajib lokal.")
+# --- FUNGSI SECURITY ---
 
 def check_virustotal(url):
-    """
-    Mengecek URL menggunakan 70+ Antivirus global (Kaspersky, BitDefender, dll).
-    Mengembalikan 'True' jika ada minimal 1 vendor yang mendeteksi ancaman.
-    """
-    if not VT_API_KEY:
-        return False, "API_MISSING"
-
-    # VirusTotal v3 API membutuhkan URL yang dienkripsi ke Base64 (tanpa tanda '=')
-    url_id = base64.urlsafe_b64encode(url.encode()).decode().strip("=")
-    api_url = f"https://www.virustotal.com/api/v3/urls/{url_id}"
-    headers = {"x-apikey": VT_API_KEY}
-
+    """Mengecek reputasi URL melalui API VirusTotal (70+ engine)"""
+    if not VT_API_KEY: return False, "API_KEY_NOT_SET"
+    
     try:
+        url_id = base64.urlsafe_b64encode(url.encode()).decode().strip("=")
+        api_url = f"https://www.virustotal.com/api/v3/urls/{url_id}"
+        headers = {"x-apikey": VT_API_KEY}
         res = requests.get(api_url, headers=headers, timeout=10)
+        
         if res.status_code == 200:
             stats = res.json()['data']['attributes']['last_analysis_stats']
-            malicious = stats.get('malicious', 0)
-            suspicious = stats.get('suspicious', 0)
-            
-            # Jika ada 1 saja vendor yang bilang ini bahaya, kita blokir!
-            if malicious > 0 or suspicious > 0:
-                return True, f"Terdeteksi bahaya oleh {malicious + suspicious} vendor keamanan siber global."
+            if stats.get('malicious', 0) > 0 or stats.get('suspicious', 0) > 0:
+                return True, "Terdeteksi bahaya oleh sistem keamanan global."
         return False, "CLEAN"
     except Exception as e:
+        logging.error(f"VT Error: {e}")
         return False, "ERROR"
 
 def get_domain_age(domain):
-    """Cek umur domain menggunakan WHOIS"""
+    """Mengecek umur domain via WHOIS"""
     try:
         w = whois.whois(domain)
         creation_date = w.creation_date
-        if isinstance(creation_date, list):
-            creation_date = creation_date[0]
+        if isinstance(creation_date, list): creation_date = creation_date[0]
         if creation_date:
             return (datetime.now() - creation_date).days
         return None
-    except:
-        return None
+    except: return None
 
 def analyze_url(url):
-    # 1. BONGKAR REDIRECT TINGKAT PERTAMA (Bit.ly dll)
+    """Logika utama pendeteksian phising"""
+    # Resolusi URL (untuk link yang di-redirect)
     try:
         res = requests.head(url, allow_redirects=True, timeout=5)
         final_url = res.url
-    except:
-        final_url = url
+    except: final_url = url
 
-    # 2. CEK SERANGAN HOMOGRAPH (Abjad Palsu Cyrillic/Greek)
-    try:
-        domain_only = urllib.parse.urlparse(final_url).netloc or final_url.split('/')[0]
-        if domain_only.encode('idna').decode('utf-8').startswith('xn--') or 'xn--' in domain_only:
-            return {
-                "status": "BAHAYA", "color": "#f8d7da", "text_color": "#721c24",
-                "message": "🚨 BAHAYA! (THREAT: HOMOGRAPH ATTACK). Link ini menggunakan huruf palsu yang dienkripsi."
-            }
-    except:
-        pass
+    # 1. Homograph Detection (xn--)
+    domain_only = urllib.parse.urlparse(final_url).netloc or final_url.split('/')[0]
+    if 'xn--' in domain_only:
+        return {"status": "BAHAYA", "message": "🚨 Terdeteksi Homograph Attack (karakter palsu)."}
 
-    # 3. SCAN MENGGUNAKAN 70+ ENGINE VIRUSTOTAL
+    # 2. VirusTotal Scan
     is_malicious, vt_msg = check_virustotal(final_url)
     if is_malicious:
-        return {
-            "status": "BAHAYA", "color": "#f8d7da", "text_color": "#721c24",
-            "message": f"🚨 BAHAYA! (THREAT: KNOWN MALICIOUS). {vt_msg}"
-        }
+        return {"status": "BAHAYA", "message": f"🚨 {vt_msg}"}
 
-    # 4. EKSTRAK DOMAIN UTAMA (Pemisahan Subdomain)
-    extracted = tldextract.extract(final_url)
-    root_domain = f"{extracted.domain}.{extracted.suffix}".lower()
-    subdomain = extracted.subdomain.lower()
+    # 3. Analisis Struktural
+    ext = tldextract.extract(final_url)
+    root = f"{ext.domain}.{ext.suffix}".lower()
+    
+    if root in SAFE_DOMAINS:
+        return {"status": "AMAN", "message": "✅ Situs resmi terverifikasi."}
 
-    # 5. CEK APAKAH DOMAIN INI RESMI
-    if root_domain in AUTOMATED_SAFE_DOMAINS:
-        return {
-            "status": "AMAN", "color": "#d4edda", "text_color": "#155724",
-            "message": f"✅ AMAN! (THREAT: NONE). Situs '{root_domain}' terverifikasi bersih dan aman."
-        }
+    # 4. Typosquatting
+    for safe in SAFE_DOMAINS:
+        if 0 < Levenshtein.distance(root, safe) <= 2:
+            return {"status": "BAHAYA", "message": f"🚨 Mencurigakan! Plesetan dari domain '{safe}'."}
 
-    # 6. DETEKSI MANIPULASI SUBDOMAIN
-    high_risk_brands = ["bca", "bri", "bni", "mandiri", "dana", "ovo", "gopay", "telkomsel", "facebook", "google", "instagram"]
-    for brand in high_risk_brands:
-        if brand in subdomain:
-            return {
-                "status": "BAHAYA", "color": "#f8d7da", "text_color": "#721c24",
-                "message": f"🚨 BAHAYA! (THREAT: BRAND IMPERSONATION). Memakai nama '{brand}', tapi server aslinya adalah '{root_domain}'."
-            }
-
-    # 7. DETEKSI TYPOSQUATTING TINGKAT TINGGI
-    for safe in AUTOMATED_SAFE_DOMAINS[:200]: # Hanya scan 200 teratas agar server tidak lag
-        if 0 < Levenshtein.distance(root_domain, safe) <= 2:
-            return {
-                "status": "BAHAYA", "color": "#f8d7da", "text_color": "#721c24",
-                "message": f"🚨 BAHAYA! (THREAT: TYPOSQUATTING). Link ini adalah plesetan penipuan dari situs '{safe}'."
-            }
-
-    # 8. ANALISIS INFRASTRUKTUR (UMUR DOMAIN)
-    age = get_domain_age(root_domain)
+    # 5. Domain Age
+    age = get_domain_age(root)
     if age is not None and age <= 30:
-        return {
-            "status": "MENCURIGAKAN", "color": "#fff3cd", "text_color": "#856404",
-            "message": f"⚠️ WASPADA! (THREAT: NEWLY REGISTERED DOMAIN). Website ini baru berumur {age} hari. 90% phising menggunakan domain berumur muda."
-        }
+        return {"status": "MENCURIGAKAN", "message": f"⚠️ Website baru berumur {age} hari. Waspada!"}
 
-    # 9. LOLOS SEMUA PERTAHANAN (KATEGORI: GREY AREA)
-    return {
-        "status": "PERINGATAN", "color": "#fff3cd", "text_color": "#856404",
-        "message": f"⚠️ PERINGATAN! (THREAT: UNKNOWN). Situs '{root_domain}' tidak terdeteksi mesin keamanan, namun reputasinya tidak dikenal. Lanjutkan dengan hati-hati."
-    }
+    return {"status": "PERINGATAN", "message": "⚠️ Tidak dikenal. Pastikan Anda mempercayai pengirim link ini."}
+
+# --- ROUTES ---
 
 @app.route('/')
 def home():
@@ -150,11 +98,14 @@ def home():
 
 @app.route('/api/check', methods=['POST'])
 def check_link():
-    url = request.get_json().get('url', '')
-    if not url:
-        return jsonify({"error": "URL tidak boleh kosong!"}), 400
-    return jsonify(analyze_url(url))
+    data = request.get_json()
+    url = data.get('url', '')
+    if not url: return jsonify({"error": "URL diperlukan"}), 400
+    
+    result = analyze_url(url)
+    logging.info(f"Audit: {url} -> {result['status']}")
+    return jsonify(result)
 
 if __name__ == '__main__':
-    fetch_top_domains()
-    app.run(debug=True)
+    # Mode produksi: jalankan dengan Gunicorn, bukan app.run()
+    app.run(host='0.0.0.0', port=8000)
