@@ -432,15 +432,53 @@ def health_check():
         "service": "phishlab"
     }), 200
 
-@app.route('/api/check', methods=['POST'])
+@app.post("/api/check")
+@limiter.limit("10 per minute")
 def check_link():
-    data = request.get_json()
-    url = data.get('url', '')
-    if not url: return jsonify({"error": "URL diperlukan"}), 400
-    
-    result = analyze_url(url)
-    logging.info(f"Audit: {url} -> {result['status']}")
-    return jsonify(result)
+    data = request.get_json(
+        silent=True
+    ) or {}
+
+    try:
+        normalized_url = normalize_url(
+            data.get("url", "")
+        )
+
+        result = analyze_url(
+            normalized_url
+        )
+
+    except ValueError as error:
+        return jsonify({
+            "error": str(error)
+        }), 400
+
+    except Exception:
+        logging.exception(
+            "Kesalahan saat memeriksa URL"
+        )
+
+        return jsonify({
+            "error": (
+                "Terjadi kesalahan internal "
+                "pada server."
+            )
+        }), 500
+
+    hostname = (
+        urllib.parse
+        .urlsplit(normalized_url)
+        .hostname
+        or "unknown"
+    )
+
+    logging.info(
+        "Audit domain=%s status=%s",
+        hostname,
+        result["status"]
+    )
+
+    return jsonify(result), 200
 
 if __name__ == '__main__':
     # Mode produksi: jalankan dengan Gunicorn, bukan app.run()
