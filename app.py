@@ -350,16 +350,16 @@ def analyze_url(url):
     ).lower()
 
     if any(
-    label.startswith("xn--")
-    for label in domain_only.split(".")
+        label.startswith("xn--")
+        for label in domain_only.split(".")
     ):
-    return {
-        "status": "BAHAYA",
-        "message": (
-            "🚨 Terdeteksi Homograph Attack "
-            "(karakter domain menyerupai domain lain)."
-        ),
-    }
+        return {
+            "status": "BAHAYA",
+            "message": (
+                "🚨 Terdeteksi Homograph Attack "
+                "(karakter domain menyerupai domain lain)."
+            ),
+        }
 
     # 2. VirusTotal Scan
     is_malicious, vt_msg = check_virustotal(final_url)
@@ -371,13 +371,13 @@ def analyze_url(url):
     root = f"{ext.domain}.{ext.suffix}".lower()
 
     if not ext.domain or not ext.suffix:
-    return {
-        "status": "MENCURIGAKAN",
-        "message": (
-            "⚠️ Domain tidak memiliki struktur "
-            "yang dapat diverifikasi."
-        ),
-    }
+        return {
+            "status": "MENCURIGAKAN",
+            "message": (
+                "⚠️ Domain tidak memiliki struktur "
+                "yang dapat diverifikasi."
+            ),
+        }
     
     if root in SAFE_DOMAINS:
         return {"status": "AMAN", "message": "✅ Situs resmi terverifikasi."}
@@ -496,6 +496,11 @@ def rate_limit_exceeded(_error):
         )
     }), 429
 
-if __name__ == '__main__':
-    # Mode produksi: jalankan dengan Gunicorn, bukan app.run()
-    app.run(host='0.0.0.0', port=8000)
+if __name__ == "__main__":
+    app.run(
+        host="0.0.0.0",
+        port=int(
+            os.getenv("PORT", "8000")
+        ),
+        debug=False,
+    )
