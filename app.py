@@ -19,7 +19,7 @@ VT_API_KEY = os.getenv("VT_API_KEY")
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
 # Daftar domain aman wajib
-SAFE_DOMAINS = ["google.com", "facebook.com", "instagram.com", "klikbca.com", "bni.co.id", "tokopedia.com"]
+SAFE_DOMAINS = ["google.com", "facebook.com", "instagram.com", "klikbca.com", "bni.co.id", "tokopedia.com", "apple.com", "microsoft.com", "github.com", "twitter.com", "fikom.umi.ac.id"]
 
 # --- FUNGSI SECURITY ---
 
