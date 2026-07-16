@@ -480,6 +480,22 @@ def check_link():
 
     return jsonify(result), 200
 
+@app.errorhandler(413)
+def request_too_large(_error):
+    return jsonify({
+        "error": "Ukuran request terlalu besar."
+    }), 413
+
+
+@app.errorhandler(429)
+def rate_limit_exceeded(_error):
+    return jsonify({
+        "error": (
+            "Terlalu banyak permintaan. "
+            "Coba lagi beberapa saat."
+        )
+    }), 429
+
 if __name__ == '__main__':
     # Mode produksi: jalankan dengan Gunicorn, bukan app.run()
     app.run(host='0.0.0.0', port=8000)
