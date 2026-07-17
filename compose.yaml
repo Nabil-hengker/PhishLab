@@ -1,0 +1,22 @@
+name: phishlab
+
+services:
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    image: phishlab:1.0.0
+    container_name: phishlab
+
+    restart: unless-stopped
+
+    env_file:
+      - .env
+
+    environment:
+      PORT: "8000"
+      RATE_LIMIT_STORAGE_URI: "memory://"
+
+    ports:
+      - "127.0.0.1:8000:8000"

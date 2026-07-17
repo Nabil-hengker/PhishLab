@@ -94,6 +94,22 @@ def is_public_ip(ip_text):
     except ValueError:
         return False
 
+def is_homograph_hostname(hostname):
+    """
+    Mendeteksi hostname yang memiliki label IDNA/punycode.
+
+    Contoh:
+    аррӏе.com -> xn--80ak6aa92e.com
+    """
+    if not hostname:
+        return False
+
+    hostname = hostname.rstrip(".").lower()
+
+    return any(
+        label.startswith("xn--")
+        for label in hostname.split(".")
+    )
 
 def ensure_public_host(hostname):
     normalized = hostname.rstrip(".").lower()
@@ -246,11 +262,33 @@ def normalize_url(raw_url):
         "",
     ))
 
+
+
 def resolve_safe_url(url):
+    """
+    Mengikuti redirect secara manual.
+
+    Homograph diperiksa sebelum DNS lookup dan sebelum
+    aplikasi mengirim request ke domain tujuan.
+    """
     current_url = normalize_url(url)
 
     for _ in range(MAX_REDIRECTS + 1):
         response = None
+
+        parsed_current_url = urllib.parse.urlsplit(current_url)
+        current_hostname = (
+            parsed_current_url.hostname or ""
+        ).lower()
+
+        # Jangan mengakses domain homograph.
+        # Kembalikan URL agar analyze_url dapat menandainya sebagai bahaya.
+        if is_homograph_hostname(current_hostname):
+            return current_url
+
+        # Pemeriksaan SSRF dilakukan hanya setelah
+        # dipastikan bukan domain homograph.
+        ensure_public_host(current_hostname)
 
         try:
             response = HTTP_SESSION.head(
@@ -259,6 +297,7 @@ def resolve_safe_url(url):
                 timeout=(3, 5),
             )
 
+            # Sebagian server tidak mendukung HEAD.
             if response.status_code == 405:
                 response.close()
 
@@ -269,22 +308,17 @@ def resolve_safe_url(url):
                     stream=True,
                 )
 
-            if (
-                response.status_code
-                not in REDIRECT_STATUS_CODES
-            ):
+            if response.status_code not in REDIRECT_STATUS_CODES:
                 return current_url
 
-            redirect_target = response.headers.get(
-                "Location"
-            )
+            redirect_target = response.headers.get("Location")
 
             if not redirect_target:
                 return current_url
 
             next_url = urllib.parse.urljoin(
                 current_url,
-                redirect_target
+                redirect_target,
             )
 
             current_url = normalize_url(next_url)
@@ -328,49 +362,68 @@ def get_domain_age(domain):
     except: return None
 
 def analyze_url(url):
-    """Logika utama pendeteksian phising"""
-    # Resolusi URL (untuk link yang di-redirect)
-    try:
-        final_url = resolve_safe_url(url)
-    except requests.RequestException as error:
-        logging.warning(
-            "Resolusi URL gagal: %s",
-            error
-        )
+    """Logika utama pendeteksian phishing."""
 
-        final_url = normalize_url(url)
+    normalized_url = normalize_url(url)
 
-    # 1. Homograph Detection (xn--)
-    parsed_final_url = urllib.parse.urlsplit(
-    final_url
-    )
-
-    domain_only = (
-        parsed_final_url.hostname or ""
+    initial_hostname = (
+        urllib.parse
+        .urlsplit(normalized_url)
+        .hostname
+        or ""
     ).lower()
 
-    if any(
-        label.startswith("xn--")
-        for label in domain_only.split(".")
-    ):
+    # 1. Pemeriksaan homograph sebelum koneksi jaringan.
+    if is_homograph_hostname(initial_hostname):
         return {
             "status": "BAHAYA",
             "message": (
-                "🚨 Terdeteksi Homograph Attack "
-                "(karakter domain menyerupai domain lain)."
+                "🚨 Terdeteksi Homograph Attack. "
+                "Domain menggunakan karakter Unicode yang "
+                "menyerupai domain resmi."
             ),
         }
 
-    # 2. VirusTotal Scan
-    is_malicious, vt_msg = check_virustotal(final_url)
+    try:
+        final_url = resolve_safe_url(normalized_url)
+
+    except requests.RequestException as exc:
+        logging.warning(
+            "Resolusi URL gagal: %s",
+            exc
+        )
+        final_url = normalized_url
+
+    parsed_final_url = urllib.parse.urlsplit(final_url)
+
+    hostname = (
+        parsed_final_url.hostname or ""
+    ).lower()
+
+    # Pemeriksaan kembali setelah proses redirect.
+    if is_homograph_hostname(hostname):
+        return {
+            "status": "BAHAYA",
+            "message": (
+                "🚨 Terdeteksi Homograph Attack. "
+                "Domain menggunakan karakter Unicode yang "
+                "menyerupai domain resmi."
+            ),
+        }
+
+    # 2. VirusTotal
+    is_malicious, vt_message = check_virustotal(final_url)
+
     if is_malicious:
-        return {"status": "BAHAYA", "message": f"🚨 {vt_msg}"}
+        return {
+            "status": "BAHAYA",
+            "message": f"🚨 {vt_message}",
+        }
 
-    # 3. Analisis Struktural
-    ext = TLD_EXTRACTOR(domain_only)
-    root = f"{ext.domain}.{ext.suffix}".lower()
+    # 3. Analisis struktur domain
+    extracted = TLD_EXTRACTOR(hostname)
 
-    if not ext.domain or not ext.suffix:
+    if not extracted.domain or not extracted.suffix:
         return {
             "status": "MENCURIGAKAN",
             "message": (
@@ -378,22 +431,52 @@ def analyze_url(url):
                 "yang dapat diverifikasi."
             ),
         }
-    
-    if root in SAFE_DOMAINS:
-        return {"status": "AMAN", "message": "✅ Situs resmi terverifikasi."}
+
+    root_domain = (
+        f"{extracted.domain}.{extracted.suffix}"
+    ).lower()
+
+    if root_domain in SAFE_DOMAINS:
+        return {
+            "status": "AMAN",
+            "message": "✅ Situs resmi terverifikasi.",
+        }
 
     # 4. Typosquatting
-    for safe in SAFE_DOMAINS:
-        if 0 < Levenshtein.distance(root, safe) <= 2:
-            return {"status": "BAHAYA", "message": f"🚨 Mencurigakan! Plesetan dari domain '{safe}'."}
+    for safe_domain in SAFE_DOMAINS:
+        distance = Levenshtein.distance(
+            root_domain,
+            safe_domain,
+        )
 
-    # 5. Domain Age
-    age = get_domain_age(root)
+        if 0 < distance <= 2:
+            return {
+                "status": "BAHAYA",
+                "message": (
+                    "🚨 Mencurigakan! "
+                    f"Plesetan dari domain '{safe_domain}'."
+                ),
+            }
+
+    # 5. Umur domain
+    age = get_domain_age(root_domain)
+
     if age is not None and age <= 30:
-        return {"status": "MENCURIGAKAN", "message": f"⚠️ Website baru berumur {age} hari. Waspada!"}
+        return {
+            "status": "MENCURIGAKAN",
+            "message": (
+                f"⚠️ Website baru berumur {age} hari. "
+                "Waspada!"
+            ),
+        }
 
-    return {"status": "PERINGATAN", "message": "⚠️ Tidak dikenal. Pastikan Anda mempercayai pengirim link ini."}
-
+    return {
+        "status": "PERINGATAN",
+        "message": (
+            "⚠️ Tidak dikenal. Pastikan Anda "
+            "mempercayai pengirim tautan ini."
+        ),
+    }
 # --- ROUTES ---
 
 @app.after_request
