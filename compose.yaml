@@ -19,4 +19,4 @@ services:
       RATE_LIMIT_STORAGE_URI: "memory://"
 
     ports:
-      - "127.0.0.1:8000:8000"
+      - "0.0.0.0:8000:8000"
