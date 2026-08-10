@@ -268,11 +268,148 @@
         .blink { animation: blink-animation 1s steps(2, start) infinite; }
         @keyframes blink-animation { to { visibility: hidden; } }
 
+
+
+        .batch-panel {
+            margin-top: 28px;
+            border-top: 1px solid var(--border);
+            padding-top: 24px;
+        }
+
+        .batch-panel h2 {
+            margin: 0 0 8px;
+            font-size: 17px;
+            text-transform: uppercase;
+        }
+
+        .batch-help {
+            color: var(--muted);
+            font-size: 12px;
+            line-height: 1.6;
+            margin-bottom: 14px;
+        }
+
+        .batch-controls {
+            display: grid;
+            grid-template-columns: minmax(220px, 1fr) auto auto auto;
+            gap: 10px;
+            align-items: stretch;
+        }
+
+        .file-picker {
+            border: 1px dashed #444;
+            background: #000;
+            min-height: 50px;
+            padding: 10px 12px;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            color: #ccc;
+            cursor: pointer;
+            overflow: hidden;
+        }
+
+        .file-picker:hover { border-color: var(--green); }
+        .file-picker input { display: none; }
+        .file-name { color: var(--green); overflow-wrap: anywhere; }
+
+        .button-secondary { border-color: #555; color: #aaa; }
+        .button-secondary:hover { background: #222; color: #fff; box-shadow: none; }
+
+        .batch-status {
+            display: none;
+            margin-top: 16px;
+            border: 1px solid var(--border);
+            background: #000;
+            padding: 14px;
+        }
+
+        .batch-status-line {
+            display: flex;
+            justify-content: space-between;
+            gap: 12px;
+            flex-wrap: wrap;
+            color: #ddd;
+            font-size: 13px;
+        }
+
+        .batch-progress {
+            height: 10px;
+            border: 1px solid #333;
+            margin-top: 12px;
+            overflow: hidden;
+        }
+
+        .batch-progress > div {
+            height: 100%;
+            width: 0;
+            background: var(--green);
+            transition: width .2s ease;
+        }
+
+        .batch-summary {
+            display: grid;
+            grid-template-columns: repeat(6, minmax(90px, 1fr));
+            gap: 8px;
+            margin-top: 12px;
+        }
+
+        .summary-card {
+            border: 1px solid var(--border);
+            padding: 9px;
+            min-width: 0;
+        }
+
+        .summary-label { color: var(--muted); font-size: 10px; text-transform: uppercase; }
+        .summary-value { color: #fff; font-size: 18px; margin-top: 4px; }
+
+        .batch-table-wrap {
+            display: none;
+            margin-top: 14px;
+            overflow: auto;
+            max-height: 520px;
+            border: 1px solid var(--border);
+        }
+
+        .batch-table {
+            width: 100%;
+            min-width: 980px;
+            border-collapse: collapse;
+            color: #ccc;
+            font-size: 12px;
+        }
+
+        .batch-table th, .batch-table td {
+            border-bottom: 1px solid #1d1d1d;
+            padding: 9px 8px;
+            text-align: left;
+            vertical-align: top;
+            overflow-wrap: anywhere;
+        }
+
+        .batch-table th {
+            position: sticky;
+            top: 0;
+            background: #0b0b0b;
+            color: var(--green);
+            z-index: 1;
+        }
+
+        .batch-url-cell { max-width: 330px; }
+        .batch-reason-cell { max-width: 280px; color: #aaa; }
+        .batch-detail-btn { padding: 6px 8px; font-size: 11px; white-space: nowrap; }
+        .batch-error { color: var(--red); }
+        .batch-status-aman { color: var(--green); font-weight: bold; }
+        .batch-status-bahaya { color: var(--red); font-weight: bold; }
+        .batch-status-warning { color: var(--yellow); font-weight: bold; }
+
         @media (max-width: 680px) {
             body { padding: 16px 10px; }
             .terminal-container { padding: 46px 16px 18px; }
             .input-group { grid-template-columns: 1fr; }
             .metadata-grid { grid-template-columns: 1fr; }
+            .batch-controls { grid-template-columns: 1fr; }
+            .batch-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
         }
     </style>
 </head>
@@ -298,6 +435,61 @@
     </div>
 
     <div id="result" aria-live="polite"></div>
+
+    <section class="batch-panel" aria-labelledby="batchTitle">
+        <h2 id="batchTitle">&gt;_ Batch Scanning CSV</h2>
+        <p class="batch-help">
+            Upload CSV berisi kolom <strong>url</strong> (juga menerima link/target_url/website) atau URL pada kolom pertama.
+            Scanner memproses URL secara bertahap agar batch 200+ tidak membuat satu request panjang yang terkena timeout.
+            Batas default: 2.000 URL per file.
+        </p>
+
+        <div class="batch-controls">
+            <label class="file-picker" for="batchFile">
+                <span>[CSV]</span>
+                <span id="batchFileName" class="file-name">Pilih file .csv</span>
+                <input type="file" id="batchFile" accept=".csv,text/csv">
+            </label>
+            <button id="batchStartBtn" type="button">UPLOAD + SCAN</button>
+            <button id="batchStopBtn" type="button" class="button-secondary" disabled>STOP</button>
+            <button id="batchExportBtn" type="button" class="button-secondary" disabled>EXPORT CSV</button>
+        </div>
+
+        <div id="batchStatus" class="batch-status" aria-live="polite">
+            <div class="batch-status-line">
+                <span id="batchStatusText">Menunggu batch...</span>
+                <span id="batchProgressText">0 / 0</span>
+            </div>
+            <div class="batch-progress"><div id="batchProgressFill"></div></div>
+
+            <div class="batch-summary">
+                <div class="summary-card"><div class="summary-label">Total</div><div id="sumTotal" class="summary-value">0</div></div>
+                <div class="summary-card"><div class="summary-label">Selesai</div><div id="sumDone" class="summary-value">0</div></div>
+                <div class="summary-card"><div class="summary-label">Aman</div><div id="sumAman" class="summary-value">0</div></div>
+                <div class="summary-card"><div class="summary-label">Peringatan</div><div id="sumWarning" class="summary-value">0</div></div>
+                <div class="summary-card"><div class="summary-label">Mencurigakan/Bahaya</div><div id="sumRisky" class="summary-value">0</div></div>
+                <div class="summary-card"><div class="summary-label">Error</div><div id="sumError" class="summary-value">0</div></div>
+            </div>
+        </div>
+
+        <div id="batchTableWrap" class="batch-table-wrap">
+            <table class="batch-table">
+                <thead>
+                    <tr>
+                        <th>#</th>
+                        <th>Input URL</th>
+                        <th>Status</th>
+                        <th>Risk</th>
+                        <th>Root Domain</th>
+                        <th>VT M/S</th>
+                        <th>Alasan Utama</th>
+                        <th>Detail</th>
+                    </tr>
+                </thead>
+                <tbody id="batchTableBody"></tbody>
+            </table>
+        </div>
+    </section>
 </div>
 
 <script>
@@ -475,6 +667,298 @@
             checkBtn.disabled = false;
         }
     }
+
+
+    // ========================================================
+    // BATCH CSV SCANNER
+    // ========================================================
+    const batchFile = document.getElementById('batchFile');
+    const batchFileName = document.getElementById('batchFileName');
+    const batchStartBtn = document.getElementById('batchStartBtn');
+    const batchStopBtn = document.getElementById('batchStopBtn');
+    const batchExportBtn = document.getElementById('batchExportBtn');
+    const batchStatus = document.getElementById('batchStatus');
+    const batchStatusText = document.getElementById('batchStatusText');
+    const batchProgressText = document.getElementById('batchProgressText');
+    const batchProgressFill = document.getElementById('batchProgressFill');
+    const batchTableWrap = document.getElementById('batchTableWrap');
+    const batchTableBody = document.getElementById('batchTableBody');
+
+    const batchSummaryEls = {
+        total: document.getElementById('sumTotal'),
+        done: document.getElementById('sumDone'),
+        aman: document.getElementById('sumAman'),
+        warning: document.getElementById('sumWarning'),
+        risky: document.getElementById('sumRisky'),
+        error: document.getElementById('sumError'),
+    };
+
+    const BATCH_CONCURRENCY = 2;
+    const BATCH_DELAY_MS = 1100;
+
+    let batchState = {
+        running: false,
+        stopRequested: false,
+        items: [],
+        records: [],
+        nextIndex: 0,
+        completed: 0,
+    };
+
+    batchFile.addEventListener('change', () => {
+        batchFileName.textContent = batchFile.files?.[0]?.name || 'Pilih file .csv';
+    });
+    batchStartBtn.addEventListener('click', startBatchScan);
+    batchStopBtn.addEventListener('click', () => {
+        batchState.stopRequested = true;
+        batchStopBtn.disabled = true;
+        batchStatusText.textContent = 'Menghentikan batch setelah scan aktif selesai...';
+    });
+    batchExportBtn.addEventListener('click', exportBatchCsv);
+
+    function sleep(ms) {
+        return new Promise(resolve => setTimeout(resolve, ms));
+    }
+
+    function batchStatusClass(status) {
+        if (status === 'AMAN') return 'batch-status-aman';
+        if (status === 'BAHAYA') return 'batch-status-bahaya';
+        if (status === 'PERINGATAN' || status === 'MENCURIGAKAN') return 'batch-status-warning';
+        return '';
+    }
+
+    function resetBatchUi(total) {
+        batchStatus.style.display = 'block';
+        batchTableWrap.style.display = 'block';
+        batchTableBody.replaceChildren();
+        batchProgressFill.style.width = '0%';
+        batchProgressText.textContent = `0 / ${total}`;
+        batchStatusText.textContent = `Batch siap: ${total} URL. Memulai scan...`;
+        Object.values(batchSummaryEls).forEach(node => node.textContent = '0');
+        batchSummaryEls.total.textContent = String(total);
+    }
+
+    function updateBatchSummary() {
+        const completedRecords = batchState.records.filter(record => record.done);
+        const errors = completedRecords.filter(record => record.error).length;
+        const aman = completedRecords.filter(record => record.summary?.status === 'AMAN').length;
+        const warning = completedRecords.filter(record => record.summary?.status === 'PERINGATAN').length;
+        const risky = completedRecords.filter(record =>
+            record.summary?.status === 'MENCURIGAKAN' || record.summary?.status === 'BAHAYA'
+        ).length;
+
+        batchSummaryEls.total.textContent = String(batchState.items.length);
+        batchSummaryEls.done.textContent = String(batchState.completed);
+        batchSummaryEls.aman.textContent = String(aman);
+        batchSummaryEls.warning.textContent = String(warning);
+        batchSummaryEls.risky.textContent = String(risky);
+        batchSummaryEls.error.textContent = String(errors);
+
+        const total = batchState.items.length || 1;
+        const percent = Math.round((batchState.completed / total) * 100);
+        batchProgressFill.style.width = `${percent}%`;
+        batchProgressText.textContent = `${batchState.completed} / ${batchState.items.length} (${percent}%)`;
+        batchExportBtn.disabled = batchState.completed === 0;
+    }
+
+    function createBatchRow(record, index) {
+        const row = document.createElement('tr');
+        const fields = [
+            String(index + 1),
+            record.item.url,
+            'PENDING',
+            '-',
+            '-',
+            '-',
+            'Menunggu scan...',
+        ];
+
+        fields.forEach((value, fieldIndex) => {
+            const cell = element('td', fieldIndex === 1 ? 'batch-url-cell' : (fieldIndex === 6 ? 'batch-reason-cell' : ''), value);
+            row.appendChild(cell);
+        });
+
+        const actionCell = document.createElement('td');
+        const detailBtn = element('button', 'batch-detail-btn', 'DETAIL');
+        detailBtn.type = 'button';
+        detailBtn.disabled = true;
+        detailBtn.addEventListener('click', () => {
+            if (!record.detail) return;
+            renderResult(record.detail);
+            resultBox.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        });
+        actionCell.appendChild(detailBtn);
+        row.appendChild(actionCell);
+
+        record.row = row;
+        record.detailBtn = detailBtn;
+        batchTableBody.appendChild(row);
+    }
+
+    function updateBatchRow(record) {
+        const cells = record.row.children;
+        if (record.error) {
+            cells[2].textContent = 'ERROR';
+            cells[2].className = 'batch-error';
+            cells[6].textContent = record.error;
+            return;
+        }
+
+        const summary = record.summary;
+        cells[2].textContent = summary.status || '-';
+        cells[2].className = batchStatusClass(summary.status);
+        cells[3].textContent = `${summary.risk_score ?? '-'} / 100`;
+        cells[4].textContent = summary.root_domain || '-';
+        const vt = summary.virustotal || {};
+        const malicious = vt.malicious ?? '-';
+        const suspicious = vt.suspicious ?? '-';
+        cells[5].textContent = `${malicious} / ${suspicious}`;
+        cells[6].textContent = (summary.primary_reasons || []).join('; ') || 'Tidak ada indikator warning/critical.';
+        record.detailBtn.disabled = !record.detail;
+    }
+
+    async function parseBatchCsv(file) {
+        const form = new FormData();
+        form.append('file', file);
+        const response = await fetch('/api/batch/parse', { method: 'POST', body: form });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || 'CSV tidak dapat dibaca.');
+        return data;
+    }
+
+    async function requestBatchScan(item, retry429 = true) {
+        const response = await fetch('/api/batch/check', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ url: item.url })
+        });
+
+        let data = {};
+        try { data = await response.json(); } catch (_) {}
+
+        if (response.status === 429 && retry429) {
+            await sleep(3000);
+            return requestBatchScan(item, false);
+        }
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        return data;
+    }
+
+    async function batchWorker() {
+        while (!batchState.stopRequested) {
+            const index = batchState.nextIndex++;
+            if (index >= batchState.items.length) return;
+
+            const item = batchState.items[index];
+            const record = batchState.records[index];
+            record.row.children[2].textContent = 'SCANNING';
+            record.row.children[6].textContent = 'Menganalisis URL...';
+
+            try {
+                const data = await requestBatchScan(item);
+                record.summary = data.summary;
+                record.detail = data.detail;
+            } catch (error) {
+                record.error = error.message || 'Scan gagal.';
+            } finally {
+                record.done = true;
+                batchState.completed += 1;
+                updateBatchRow(record);
+                updateBatchSummary();
+            }
+
+            if (!batchState.stopRequested) await sleep(BATCH_DELAY_MS);
+        }
+    }
+
+    async function startBatchScan() {
+        if (batchState.running) return;
+        const file = batchFile.files?.[0];
+        if (!file) {
+            alert('[ERROR] Pilih file CSV terlebih dahulu.');
+            return;
+        }
+
+        batchStartBtn.disabled = true;
+        batchStopBtn.disabled = false;
+        batchExportBtn.disabled = true;
+        batchState.running = true;
+        batchState.stopRequested = false;
+
+        try {
+            batchStatus.style.display = 'block';
+            batchStatusText.textContent = 'Memvalidasi CSV...';
+            const parsed = await parseBatchCsv(file);
+
+            batchState.items = parsed.items || [];
+            batchState.records = batchState.items.map(item => ({ item, done: false, summary: null, detail: null, error: null }));
+            batchState.nextIndex = 0;
+            batchState.completed = 0;
+            resetBatchUi(batchState.items.length);
+            batchState.records.forEach(createBatchRow);
+
+            const workers = Array.from(
+                { length: Math.min(BATCH_CONCURRENCY, batchState.items.length) },
+                () => batchWorker()
+            );
+            await Promise.all(workers);
+
+            if (batchState.stopRequested && batchState.completed < batchState.items.length) {
+                batchStatusText.textContent = `Batch dihentikan: ${batchState.completed}/${batchState.items.length} URL selesai.`;
+            } else {
+                batchStatusText.textContent = `Batch selesai: ${batchState.completed} URL telah diproses.`;
+            }
+        } catch (error) {
+            batchStatus.style.display = 'block';
+            batchStatusText.textContent = `ERROR: ${error.message || 'Batch gagal.'}`;
+            alert(`[BATCH ERROR] ${error.message || 'Batch gagal.'}`);
+        } finally {
+            batchState.running = false;
+            batchStartBtn.disabled = false;
+            batchStopBtn.disabled = true;
+            updateBatchSummary();
+        }
+    }
+
+    function csvEscape(value) {
+        const text = value === null || value === undefined ? '' : String(value);
+        if (/[",\n\r]/.test(text)) return `"${text.replaceAll('"', '""')}"`;
+        return text;
+    }
+
+    function exportBatchCsv() {
+        const finished = batchState.records.filter(record => record.done);
+        if (!finished.length) return;
+
+        const header = [
+            'row', 'input_url', 'status', 'risk_score', 'risk_label', 'normalized_url',
+            'final_url', 'root_domain', 'redirect_count', 'vt_malicious', 'vt_suspicious',
+            'vt_harmless', 'vt_undetected', 'primary_reasons', 'error', 'engine_version'
+        ];
+
+        const lines = [header.join(',')];
+        finished.forEach(record => {
+            const s = record.summary || {};
+            const vt = s.virustotal || {};
+            const row = [
+                record.item.row, record.item.url, s.status || '', s.risk_score ?? '', s.risk_label || '',
+                s.normalized_url || '', s.final_url || '', s.root_domain || '', s.redirect_count ?? '',
+                vt.malicious ?? '', vt.suspicious ?? '', vt.harmless ?? '', vt.undetected ?? '',
+                (s.primary_reasons || []).join(' | '), record.error || '', s.engine_version || ''
+            ];
+            lines.push(row.map(csvEscape).join(','));
+        });
+
+        const blob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(blob);
+        link.download = `phishlab_batch_results_${new Date().toISOString().replace(/[:.]/g, '-')}.csv`;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    }
+
 </script>
 </body>
 </html>

@@ -1,9 +1,13 @@
 import base64
+import csv
+import io
 import ipaddress
 import logging
 import os
 import socket
 import urllib.parse
+import unicodedata
+import re
 from datetime import datetime
 
 import Levenshtein
@@ -20,10 +24,10 @@ from flask_limiter.util import get_remote_address
 # ============================================================
 load_dotenv()
 
-APP_VERSION = "1.2.1-vt-threshold-fix"
+APP_VERSION = "1.4.0-redirect-subdomain-visual"
 
 app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 16 * 1024
+app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
 
 VT_API_KEY = os.getenv("VT_API_KEY")
 RATE_LIMIT_STORAGE_URI = os.getenv("RATE_LIMIT_STORAGE_URI", "memory://")
@@ -52,12 +56,61 @@ SAFE_DOMAINS = {
     "github.com",
     "twitter.com",
     "fikom.umi.ac.id",
+    "paypal.com",
+    "whatsapp.com",
+    "amazon.com",
+    "netflix.com",
+    "linkedin.com",
+    "yahoo.com",
+    "dropbox.com",
+    "adobe.com",
+    "office.com",
+    "microsoftonline.com",
+}
+
+# Domain penyingkat yang umum. Daftar ini tidak menentukan bahwa domain
+# berbahaya; hanya memaksa resolusi redirect secara lebih ketat sebelum
+# domain tujuan dinilai.
+SHORTENER_DOMAINS = {
+    "bit.ly",
+    "tinyurl.com",
+    "t.co",
+    "goo.gl",
+    "ow.ly",
+    "is.gd",
+    "cutt.ly",
+    "rebrand.ly",
+    "buff.ly",
+    "shorturl.at",
+    "tiny.cc",
+    "rb.gy",
+}
+
+# Karakter Unicode yang sering menyerupai karakter Latin. Ini bukan daftar
+# Unicode confusable lengkap, tetapi cukup untuk membentuk visual skeleton
+# terhadap pola homograph umum tanpa dependency tambahan.
+VISUAL_CONFUSABLES = {
+    ord("а"): "a", ord("А"): "a", ord("ɑ"): "a", ord("α"): "a",
+    ord("е"): "e", ord("Е"): "e", ord("ε"): "e",
+    ord("о"): "o", ord("О"): "o", ord("ο"): "o",
+    ord("р"): "p", ord("Р"): "p", ord("ρ"): "p",
+    ord("с"): "c", ord("С"): "c", ord("ϲ"): "c",
+    ord("х"): "x", ord("Х"): "x", ord("χ"): "x",
+    ord("у"): "y", ord("У"): "y", ord("γ"): "y",
+    ord("і"): "i", ord("І"): "i", ord("ι"): "i",
+    ord("ј"): "j", ord("Ј"): "j",
+    ord("ӏ"): "l", ord("Ӏ"): "l", ord("ⅼ"): "l",
+    ord("ԁ"): "d", ord("ԛ"): "q", ord("Ь"): "b", ord("Ꮟ"): "b",
+    ord("0"): "o", ord("1"): "l", ord("3"): "e", ord("5"): "s", ord("7"): "t",
 }
 
 ALLOWED_SCHEMES = {"http", "https"}
 ALLOWED_PORTS = {80, 443}
 MAX_URL_LENGTH = 2048
-MAX_REDIRECTS = 5
+MAX_REDIRECTS = 8
+MAX_BATCH_FILE_BYTES = 1 * 1024 * 1024
+MAX_BATCH_URLS = int(os.getenv("MAX_BATCH_URLS", "2000"))
+BATCH_URL_HEADER_NAMES = {"url", "link", "target_url", "target", "website", "uri"}
 BLOCKED_HOSTNAMES = {"localhost", "localhost.localdomain"}
 REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
 
@@ -65,7 +118,7 @@ TLD_EXTRACTOR = tldextract.TLDExtract(suffix_list_urls=())
 
 HTTP_SESSION = requests.Session()
 HTTP_SESSION.trust_env = False
-HTTP_SESSION.headers.update({"User-Agent": "PhishLab-Scanner/1.1-XAI"})
+HTTP_SESSION.headers.update({"User-Agent": "PhishLab-Scanner/1.4-XAI"})
 
 
 # ============================================================
@@ -171,6 +224,9 @@ def build_result(
         score = max(score, 90)
 
     score = clamp_score(score)
+    domain_parts = extract_domain_parts(hostname) if hostname else {
+        "unicode_hostname": "", "subdomain": "", "domain": "", "suffix": ""
+    }
     return {
         "status": status,
         "message": status_message(status),
@@ -181,6 +237,10 @@ def build_result(
             "normalized_url": normalized_url,
             "final_url": final_url,
             "hostname": hostname,
+            "unicode_hostname": domain_parts.get("unicode_hostname", ""),
+            "subdomain": domain_parts.get("subdomain", ""),
+            "domain": domain_parts.get("domain", ""),
+            "suffix": domain_parts.get("suffix", ""),
             "root_domain": root_domain,
             "redirect_count": len(redirect_chain),
         },
@@ -199,6 +259,129 @@ def build_result(
 
 
 # ============================================================
+# BATCH CSV HELPERS
+# ============================================================
+def parse_batch_csv_bytes(raw_bytes):
+    """
+    Membaca CSV batch secara aman dan mengembalikan daftar URL.
+
+    Format yang didukung:
+    - Header bernama url/link/target_url/target/website/uri; atau
+    - Tanpa header, URL diambil dari kolom pertama.
+    - Delimiter koma, titik koma, tab, atau pipe akan dideteksi otomatis.
+    """
+    if not raw_bytes:
+        raise ValueError("File CSV kosong.")
+
+    if len(raw_bytes) > MAX_BATCH_FILE_BYTES:
+        raise ValueError(
+            f"Ukuran CSV melebihi batas {MAX_BATCH_FILE_BYTES // 1024} KB."
+        )
+
+    try:
+        text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError as error:
+        raise ValueError("CSV harus menggunakan encoding UTF-8.") from error
+
+    # Lindungi parser dari input dengan karakter NUL.
+    if "\x00" in text:
+        raise ValueError("CSV mengandung karakter yang tidak valid.")
+
+    sample = text[:8192]
+    try:
+        dialect = csv.Sniffer().sniff(sample, delimiters=",;\t|")
+    except csv.Error:
+        dialect = csv.excel
+
+    reader = csv.reader(io.StringIO(text), dialect)
+    rows = []
+    for row in reader:
+        if not row:
+            continue
+        cleaned = [cell.strip() for cell in row]
+        if not any(cleaned):
+            continue
+        rows.append(cleaned)
+
+    if not rows:
+        raise ValueError("CSV tidak memiliki baris URL yang dapat diproses.")
+
+    first_row_lower = [cell.lower() for cell in rows[0]]
+    url_column = 0
+    start_index = 0
+
+    for index, cell in enumerate(first_row_lower):
+        if cell in BATCH_URL_HEADER_NAMES:
+            url_column = index
+            start_index = 1
+            break
+
+    urls = []
+    for row_number, row in enumerate(rows[start_index:], start=start_index + 1):
+        if url_column >= len(row):
+            continue
+        value = row[url_column].strip()
+        if not value or value.startswith("#"):
+            continue
+        urls.append({"row": row_number, "url": value})
+        if len(urls) > MAX_BATCH_URLS:
+            raise ValueError(
+                f"Jumlah URL melebihi batas batch {MAX_BATCH_URLS}. "
+                "Bagi file menjadi beberapa batch."
+            )
+
+    if not urls:
+        raise ValueError(
+            "Tidak ada URL yang ditemukan. Gunakan kolom 'url' atau letakkan URL pada kolom pertama."
+        )
+
+    return urls
+
+
+def extract_virustotal_signal(result):
+    """Mengambil ringkasan VirusTotal dari explainability result."""
+    for signal in result.get("explainability", {}).get("signals", []):
+        if signal.get("code") != "VIRUSTOTAL_REPUTATION":
+            continue
+        evidence = signal.get("evidence", "")
+        stats = {"malicious": None, "suspicious": None, "harmless": None, "undetected": None}
+        for part in evidence.split(","):
+            key, sep, value = part.strip().partition("=")
+            if sep and key in stats:
+                try:
+                    stats[key] = int(value)
+                except ValueError:
+                    pass
+        return stats
+    return {"malicious": None, "suspicious": None, "harmless": None, "undetected": None}
+
+
+def compact_batch_result(input_url, result):
+    """Ringkasan yang nyaman dipakai tabel/export CSV pada frontend."""
+    signals = result.get("explainability", {}).get("signals", [])
+    risky_signals = [
+        signal.get("title") or signal.get("code")
+        for signal in signals
+        if signal.get("level") in {"critical", "warning"}
+    ]
+    vt = extract_virustotal_signal(result)
+    metadata = result.get("metadata", {})
+    return {
+        "input_url": input_url,
+        "status": result.get("status"),
+        "risk_score": result.get("risk_score"),
+        "risk_label": result.get("risk_label"),
+        "normalized_url": metadata.get("normalized_url"),
+        "final_url": metadata.get("final_url"),
+        "root_domain": metadata.get("root_domain"),
+        "redirect_count": metadata.get("redirect_count", 0),
+        "primary_reasons": risky_signals[:4],
+        "virustotal": vt,
+        "engine_version": result.get("engine_version", APP_VERSION),
+    }
+
+
+# ============================================================
 # FUNGSI SECURITY / URL VALIDATION
 # ============================================================
 def is_public_ip(ip_text):
@@ -210,17 +393,197 @@ def is_public_ip(ip_text):
 
 
 def is_homograph_hostname(hostname):
-    """
-    Mendeteksi hostname yang memiliki label IDNA/punycode.
-
-    Catatan: implementasi ini konservatif. Setiap label xn-- ditandai sebagai
-    risiko homograph agar perilaku versi lama tetap dipertahankan.
-    """
+    """Mengembalikan True bila ada label IDNA/Punycode (xn--)."""
     if not hostname:
         return False
-
     hostname = hostname.rstrip(".").lower()
     return any(label.startswith("xn--") for label in hostname.split("."))
+
+
+def decode_idna_hostname(hostname):
+    """Decode hostname ASCII/Punycode ke Unicode untuk analisis visual."""
+    if not hostname:
+        return ""
+    hostname = hostname.rstrip(".").lower()
+    try:
+        return hostname.encode("ascii").decode("idna").lower()
+    except (UnicodeError, UnicodeEncodeError):
+        return hostname
+
+
+def visual_skeleton(value):
+    """
+    Membuat representasi visual sederhana untuk membandingkan karakter yang
+    tampak mirip (Cyrillic/Greek/angka) dengan karakter Latin.
+    """
+    if not value:
+        return ""
+    normalized = unicodedata.normalize("NFKD", value).casefold().translate(VISUAL_CONFUSABLES)
+    normalized = "".join(ch for ch in normalized if not unicodedata.combining(ch))
+    return re.sub(r"[^a-z0-9.-]", "", normalized)
+
+
+def extract_domain_parts(hostname):
+    """Pisahkan subdomain, domain registrable, dan public suffix via tldextract."""
+    ascii_hostname = (hostname or "").rstrip(".").lower()
+    extracted = TLD_EXTRACTOR(ascii_hostname)
+    root_domain = None
+    if extracted.domain and extracted.suffix:
+        root_domain = f"{extracted.domain}.{extracted.suffix}".lower()
+    return {
+        "hostname": ascii_hostname,
+        "unicode_hostname": decode_idna_hostname(ascii_hostname),
+        "subdomain": (extracted.subdomain or "").lower(),
+        "domain": (extracted.domain or "").lower(),
+        "suffix": (extracted.suffix or "").lower(),
+        "root_domain": root_domain,
+    }
+
+
+def is_url_shortener(hostname):
+    parts = extract_domain_parts(hostname)
+    return parts["root_domain"] in SHORTENER_DOMAINS
+
+
+def jaro_winkler_similarity(left, right, prefix_scale=0.1):
+    """Implementasi pure-Python Jaro-Winkler (0.0..1.0)."""
+    if left == right:
+        return 1.0
+    if not left or not right:
+        return 0.0
+
+    match_distance = max(len(left), len(right)) // 2 - 1
+    match_distance = max(0, match_distance)
+    left_matches = [False] * len(left)
+    right_matches = [False] * len(right)
+    matches = 0
+
+    for i, char in enumerate(left):
+        start = max(0, i - match_distance)
+        end = min(i + match_distance + 1, len(right))
+        for j in range(start, end):
+            if right_matches[j] or right[j] != char:
+                continue
+            left_matches[i] = True
+            right_matches[j] = True
+            matches += 1
+            break
+
+    if matches == 0:
+        return 0.0
+
+    left_ordered = [left[i] for i in range(len(left)) if left_matches[i]]
+    right_ordered = [right[j] for j in range(len(right)) if right_matches[j]]
+    transpositions = sum(a != b for a, b in zip(left_ordered, right_ordered)) / 2.0
+
+    jaro = (
+        matches / len(left)
+        + matches / len(right)
+        + (matches - transpositions) / matches
+    ) / 3.0
+
+    prefix = 0
+    for a, b in zip(left, right):
+        if a != b or prefix == 4:
+            break
+        prefix += 1
+
+    if jaro > 0.7:
+        return jaro + prefix * prefix_scale * (1.0 - jaro)
+    return jaro
+
+
+def visual_distance(candidate, reference):
+    """
+    Gabungkan normalized Levenshtein similarity dan Jaro-Winkler similarity.
+    Nilai akhir 0..100; semakin tinggi semakin mirip secara visual/string.
+    """
+    candidate_skeleton = visual_skeleton(candidate)
+    reference_skeleton = visual_skeleton(reference)
+    if not candidate_skeleton or not reference_skeleton:
+        return {
+            "score": 0.0,
+            "levenshtein_distance": None,
+            "levenshtein_similarity": 0.0,
+            "jaro_winkler": 0.0,
+            "candidate_skeleton": candidate_skeleton,
+            "reference_skeleton": reference_skeleton,
+        }
+
+    distance = Levenshtein.distance(candidate_skeleton, reference_skeleton)
+    max_len = max(len(candidate_skeleton), len(reference_skeleton), 1)
+    lev_similarity = max(0.0, 1.0 - (distance / max_len))
+    jw_similarity = jaro_winkler_similarity(candidate_skeleton, reference_skeleton)
+    combined = (0.45 * lev_similarity) + (0.55 * jw_similarity)
+    return {
+        "score": round(combined * 100, 2),
+        "levenshtein_distance": distance,
+        "levenshtein_similarity": round(lev_similarity * 100, 2),
+        "jaro_winkler": round(jw_similarity * 100, 2),
+        "candidate_skeleton": candidate_skeleton,
+        "reference_skeleton": reference_skeleton,
+    }
+
+
+def closest_visual_domain(candidate_domain):
+    if not candidate_domain:
+        return None
+    matches = []
+    for safe_domain in SAFE_DOMAINS:
+        metrics = visual_distance(candidate_domain, safe_domain)
+        matches.append((safe_domain, metrics))
+    return max(matches, key=lambda item: item[1]["score"]) if matches else None
+
+
+def analyze_subdomain_impersonation(hostname):
+    """
+    Deteksi domain resmi/merek yang diletakkan di subdomain domain lain,
+    misalnya paypal.com.evil.example atau accountfacebook.blogspot.com.
+    """
+    parts = extract_domain_parts(hostname)
+    root_domain = parts["root_domain"]
+    subdomain = parts["subdomain"]
+    if not root_domain or not subdomain:
+        return None
+
+    subdomain_lower = decode_idna_hostname(subdomain)
+    subdomain_compact = re.sub(r"[^a-z0-9]", "", visual_skeleton(subdomain_lower))
+
+    for protected in SAFE_DOMAINS:
+        if protected == root_domain:
+            continue
+        protected_parts = extract_domain_parts(protected)
+        brand = protected_parts["domain"]
+        full_domain_pattern = visual_skeleton(protected)
+        subdomain_pattern = visual_skeleton(subdomain_lower)
+
+        # Contoh kuat: paypal.com.evil.com
+        if full_domain_pattern and full_domain_pattern in subdomain_pattern:
+            return {
+                "protected_domain": protected,
+                "brand": brand,
+                "severity": "critical",
+                "score_impact": 85,
+                "evidence": (
+                    f"Subdomain '{subdomain}' memuat domain terlindungi '{protected}', "
+                    f"tetapi root domain sebenarnya adalah '{root_domain}'."
+                ),
+            }
+
+        # Contoh: paypal-login.evil.com / accountfacebook.blogspot.com
+        brand_skeleton = re.sub(r"[^a-z0-9]", "", visual_skeleton(brand))
+        if len(brand_skeleton) >= 4 and brand_skeleton in subdomain_compact:
+            return {
+                "protected_domain": protected,
+                "brand": brand,
+                "severity": "warning",
+                "score_impact": 55,
+                "evidence": (
+                    f"Subdomain '{subdomain}' mengandung merek '{brand}', "
+                    f"sementara root domain sebenarnya adalah '{root_domain}'."
+                ),
+            }
+    return None
 
 
 def ensure_public_host(hostname):
@@ -332,20 +695,30 @@ def normalize_url(raw_url):
 
 
 def resolve_safe_url_with_trace(url):
-    """Mengikuti redirect secara manual dan mengembalikan jejak redirect."""
+    """
+    Ikuti redirect secara manual dengan HEAD sebagai probe utama.
+
+    Untuk URL shortener, bila HEAD tidak mengembalikan redirect yang berguna,
+    backend melakukan GET stream tanpa mengikuti redirect otomatis. Setiap hop
+    dinormalisasi dan divalidasi ulang untuk mencegah SSRF/DNS ke jaringan lokal.
+    """
     current_url = normalize_url(url)
     redirect_chain = []
+    visited = {current_url}
 
-    for _ in range(MAX_REDIRECTS + 1):
-        response = None
+    for hop in range(MAX_REDIRECTS + 1):
         parsed_current_url = urllib.parse.urlsplit(current_url)
         current_hostname = (parsed_current_url.hostname or "").lower()
 
-        # Jangan mengakses domain IDN/punycode yang sudah ditandai oleh rule.
+        # Jangan melakukan request ke hostname Punycode sebelum analyzer lokal
+        # menilai tujuan tersebut. Ini juga melindungi redirect ke IDN berisiko.
         if is_homograph_hostname(current_hostname):
             return current_url, redirect_chain
 
         ensure_public_host(current_hostname)
+        shortener = is_url_shortener(current_hostname)
+        response = None
+        method_used = "HEAD"
 
         try:
             response = HTTP_SESSION.head(
@@ -354,8 +727,15 @@ def resolve_safe_url_with_trace(url):
                 timeout=(3, 5),
             )
 
-            if response.status_code == 405:
+            needs_get_probe = (
+                response.status_code in {400, 403, 405, 501}
+                or (shortener and response.status_code not in REDIRECT_STATUS_CODES)
+                or (shortener and not response.headers.get("Location"))
+            )
+
+            if needs_get_probe:
                 response.close()
+                method_used = "GET"
                 response = HTTP_SESSION.get(
                     current_url,
                     allow_redirects=False,
@@ -373,20 +753,27 @@ def resolve_safe_url_with_trace(url):
             next_url = urllib.parse.urljoin(current_url, redirect_target)
             normalized_next_url = normalize_url(next_url)
 
+            if normalized_next_url in visited:
+                raise ValueError("Terdeteksi redirect loop.")
+
             redirect_chain.append(
                 {
+                    "hop": hop + 1,
                     "status_code": response.status_code,
+                    "method": method_used,
+                    "shortener_source": shortener,
                     "from": current_url,
                     "to": normalized_next_url,
                 }
             )
+            visited.add(normalized_next_url)
             current_url = normalized_next_url
 
         finally:
             if response is not None:
                 response.close()
 
-    raise ValueError("URL memiliki terlalu banyak redirect.")
+    raise ValueError(f"URL memiliki terlalu banyak redirect (>{MAX_REDIRECTS}).")
 
 
 # Backward-compatible wrapper jika fungsi lama dipakai dari tempat lain.
@@ -588,87 +975,106 @@ def closest_safe_domain(root_domain):
     return min(distances, key=lambda item: item[1])
 
 
+def closest_visual_brand(hostname):
+    """Cari domain/merek terlindungi yang paling mirip dengan registrable label."""
+    parts = extract_domain_parts(hostname)
+    if not parts["domain"]:
+        return None
+
+    candidate_label = decode_idna_hostname(parts["domain"])
+    matches = []
+    for safe_domain in SAFE_DOMAINS:
+        safe_parts = extract_domain_parts(safe_domain)
+        if not safe_parts["domain"]:
+            continue
+        reference_label = decode_idna_hostname(safe_parts["domain"])
+        metrics = visual_distance(candidate_label, reference_label)
+        metrics["suffix_match"] = bool(parts["suffix"] and parts["suffix"] == safe_parts["suffix"])
+        matches.append(
+            {
+                "safe_domain": safe_domain,
+                "candidate_label": candidate_label,
+                "reference_label": reference_label,
+                "metrics": metrics,
+            }
+        )
+    return max(matches, key=lambda item: item["metrics"]["score"]) if matches else None
+
+
 # ============================================================
 # ANALISIS + EXPLAINABILITY
 # ============================================================
 def analyze_url(url):
     """
-    Logika utama pendeteksian phishing + explainability.
+    Pipeline PhishLab v1.4:
+    1. Normalize + SSRF validation.
+    2. Resolve redirect terlebih dahulu (HEAD; GET fallback untuk shortener).
+    3. Pisahkan subdomain/domain/suffix dengan tldextract.
+    4. Analisis subdomain impersonation.
+    5. Decode Punycode + Visual Distance (Levenshtein + Jaro-Winkler).
+    6. Reputasi VirusTotal, whitelist, dan umur domain.
 
-    Status tetap mempertahankan urutan keputusan inti versi sebelumnya:
-    homograph -> VirusTotal bertingkat -> struktur domain -> whitelist ->
-    typosquatting -> domain muda -> unknown domain.
-
-    Perbedaannya: setiap pemeriksaan kini menghasilkan signal dan decision_path.
+    Risk score tetap heuristik dan bukan probabilitas statistik.
     """
     signals = []
     decision_path = []
     score = 0
+    local_minimum_status = None
 
     normalized_url = normalize_url(url)
     initial_hostname = (urllib.parse.urlsplit(normalized_url).hostname or "").lower()
+    initial_parts = extract_domain_parts(initial_hostname)
+    initial_is_shortener = is_url_shortener(initial_hostname)
 
     decision_path.append("URL berhasil dinormalisasi dan lolos validasi input dasar.")
+    decision_path.append(
+        "Domain awal dipisahkan menjadi "
+        f"subdomain='{initial_parts['subdomain']}', domain='{initial_parts['domain']}', "
+        f"suffix='{initial_parts['suffix']}'."
+    )
 
-    # 1) Homograph / Punycode. Early return sengaja dipertahankan agar tidak
-    # menghubungi hostname yang sudah dianggap berbahaya.
-    if is_homograph_hostname(initial_hostname):
-        score += 100
+    if initial_is_shortener:
         add_signal(
             signals,
-            "HOMOGRAPH_PUNYCODE",
-            "Punycode / potensi homograph",
-            "critical",
-            100,
-            f"Hostname terdeteksi sebagai IDNA/Punycode: {initial_hostname}",
+            "URL_SHORTENER",
+            "URL shortener terdeteksi",
+            "info",
+            0,
+            f"Root domain awal '{initial_parts['root_domain']}' dikenal sebagai layanan penyingkat URL.",
             (
-                "PhishLab menemukan label domain berawalan 'xn--'. Pada konfigurasi "
-                "saat ini, pola tersebut diperlakukan secara konservatif sebagai "
-                "potensi homograph dan koneksi jaringan tidak dilanjutkan."
+                "PhishLab tidak menilai shortener sebagai phishing. Namun URL shortener wajib "
+                "di-resolve terlebih dahulu dengan HTTP HEAD (dan GET fallback bila perlu), "
+                "kemudian analisis dilakukan pada tujuan akhirnya."
             ),
         )
-        decision_path.append(
-            "Pemeriksaan homograph aktif: hostname Punycode terdeteksi, sehingga akses jaringan dihentikan."
-        )
-        return build_result(
-            status="BAHAYA",
-            score=score,
-            normalized_url=normalized_url,
-            final_url=normalized_url,
-            hostname=initial_hostname,
-            root_domain=get_root_domain(initial_hostname),
-            redirect_chain=[],
-            signals=signals,
-            decision_path=decision_path,
-        )
+        decision_path.append("URL shortener terdeteksi; resolusi tujuan akhir diwajibkan sebelum klasifikasi.")
 
-    add_signal(
-        signals,
-        "HOMOGRAPH_PUNYCODE",
-        "Punycode / potensi homograph",
-        "pass",
-        0,
-        "Tidak ditemukan label hostname berawalan 'xn--'.",
-        "Tidak ada indikator Punycode pada hostname yang dianalisis.",
-    )
-    decision_path.append("Pemeriksaan homograph: tidak ditemukan indikator Punycode.")
-
-    # 2) Redirect resolution
+    # --------------------------------------------------------
+    # 1) Redirect resolution. HEAD digunakan untuk semua URL.
+    # Shortener mendapatkan GET fallback bila HEAD tidak memberi redirect.
+    # --------------------------------------------------------
     redirect_chain = []
     try:
         final_url, redirect_chain = resolve_safe_url_with_trace(normalized_url)
         if redirect_chain:
+            final_host_for_evidence = (urllib.parse.urlsplit(final_url).hostname or "").lower()
             add_signal(
                 signals,
                 "REDIRECT_CHAIN",
                 "Jejak redirect",
                 "info",
                 0,
-                f"URL mengikuti {len(redirect_chain)} redirect sebelum mencapai tujuan akhir.",
-                "Redirect dicatat agar pengguna dapat melihat perubahan tujuan URL secara transparan.",
+                (
+                    f"Ditemukan {len(redirect_chain)} redirect tervalidasi. "
+                    f"Tujuan akhir: {final_host_for_evidence}"
+                ),
+                (
+                    "Setiap hop diperiksa ulang, hanya HTTP/HTTPS dan port 80/443 yang diizinkan, "
+                    "dan tujuan internal/nonpublik diblokir untuk mencegah SSRF."
+                ),
             )
             decision_path.append(
-                f"Resolusi redirect: ditemukan {len(redirect_chain)} redirect yang tervalidasi."
+                f"Resolusi redirect selesai setelah {len(redirect_chain)} hop; analisis beralih ke URL final."
             )
         else:
             add_signal(
@@ -677,10 +1083,10 @@ def analyze_url(url):
                 "Jejak redirect",
                 "pass",
                 0,
-                "Tidak ditemukan redirect HTTP pada pemeriksaan awal.",
-                "URL tujuan tidak berubah selama proses resolusi redirect.",
+                "Tidak ditemukan redirect HTTP yang mengubah tujuan URL.",
+                "Hostname yang dianalisis tetap sama dengan hostname awal.",
             )
-            decision_path.append("Resolusi redirect: URL tidak berpindah ke tujuan lain.")
+            decision_path.append("Resolusi redirect: tidak ada perubahan tujuan URL.")
     except requests.RequestException as error:
         logging.warning("Resolusi URL gagal: %s", error)
         final_url = normalized_url
@@ -691,41 +1097,231 @@ def analyze_url(url):
             "unknown",
             0,
             "Server tujuan tidak dapat diperiksa secara penuh.",
-            "Kegagalan koneksi tidak dianggap sebagai bukti phishing, sehingga analisis lokal tetap dilanjutkan.",
+            "Kegagalan koneksi tidak dianggap sebagai bukti phishing; analisis lokal tetap dilanjutkan.",
         )
-        decision_path.append("Resolusi redirect tidak tersedia; analisis dilanjutkan menggunakan URL awal.")
+        decision_path.append("Resolusi redirect tidak tersedia; analisis lokal menggunakan URL awal.")
 
     parsed_final_url = urllib.parse.urlsplit(final_url)
     hostname = (parsed_final_url.hostname or "").lower()
+    parts = extract_domain_parts(hostname)
+    root_domain = parts["root_domain"]
+    is_punycode = is_homograph_hostname(hostname)
 
-    # Redirect bisa membawa ke hostname Punycode.
-    if is_homograph_hostname(hostname):
-        score += 100
+    # Bukti khusus shortener: pastikan yang dianalisis memang target final.
+    if initial_is_shortener:
+        if redirect_chain:
+            add_signal(
+                signals,
+                "SHORTENER_RESOLVED",
+                "Resolusi shortener",
+                "pass",
+                0,
+                f"{initial_hostname} berhasil di-resolve ke {hostname}.",
+                "Semua rule domain berikutnya diterapkan pada hostname tujuan akhir, bukan domain shortener.",
+            )
+            decision_path.append(f"Shortener resolved: {initial_hostname} -> {hostname}.")
+        else:
+            score += 20
+            local_minimum_status = "PERINGATAN"
+            add_signal(
+                signals,
+                "SHORTENER_UNRESOLVED",
+                "Shortener tidak menghasilkan tujuan akhir",
+                "warning",
+                20,
+                f"Layanan shortener '{initial_hostname}' tidak menghasilkan redirect yang dapat diverifikasi.",
+                "URL shortener yang tidak dapat di-resolve tidak dianggap aman; verifikasi manual diperlukan.",
+            )
+            decision_path.append("Shortener tidak dapat di-resolve; minimum status = PERINGATAN.")
+
+    # --------------------------------------------------------
+    # 2) Struktur hostname eksplisit: subdomain/domain/suffix.
+    # --------------------------------------------------------
+    if root_domain:
         add_signal(
             signals,
-            "REDIRECT_TO_HOMOGRAPH",
-            "Redirect menuju Punycode / homograph",
-            "critical",
-            100,
-            f"Tujuan akhir redirect memiliki hostname Punycode: {hostname}",
-            "URL berubah menuju hostname yang memenuhi aturan risiko homograph PhishLab.",
+            "DOMAIN_STRUCTURE",
+            "Struktur domain",
+            "pass",
+            0,
+            (
+                f"subdomain='{parts['subdomain'] or '(none)'}', domain='{parts['domain']}', "
+                f"suffix='{parts['suffix']}', root='{root_domain}'."
+            ),
+            "tldextract digunakan agar teks merek di subdomain tidak disalahartikan sebagai root domain.",
         )
-        decision_path.append("Tujuan redirect terdeteksi Punycode; keputusan akhir = BAHAYA.")
-        return build_result(
-            "BAHAYA",
-            score,
-            normalized_url,
-            final_url,
-            hostname,
-            get_root_domain(hostname),
-            redirect_chain,
+        decision_path.append(f"Root domain final ditentukan secara akurat: {root_domain}.")
+    else:
+        score += 60
+        local_minimum_status = "MENCURIGAKAN"
+        add_signal(
             signals,
-            decision_path,
+            "DOMAIN_STRUCTURE",
+            "Struktur domain",
+            "warning",
+            60,
+            f"Root domain tidak dapat ditentukan dari hostname '{hostname}'.",
+            "Public suffix/domain registrable tidak dapat diverifikasi secara normal.",
+        )
+        decision_path.append("Root domain final tidak dapat ditentukan; minimum status = MENCURIGAKAN.")
+
+    # --------------------------------------------------------
+    # 3) Merek/domain resmi yang disisipkan ke subdomain.
+    # --------------------------------------------------------
+    subdomain_impersonation = analyze_subdomain_impersonation(hostname)
+    if subdomain_impersonation:
+        impact = subdomain_impersonation["score_impact"]
+        score += impact
+        severity = subdomain_impersonation["severity"]
+        if severity == "critical":
+            local_minimum_status = "BAHAYA"
+        elif local_minimum_status != "BAHAYA":
+            local_minimum_status = "MENCURIGAKAN"
+        add_signal(
+            signals,
+            "SUBDOMAIN_IMPERSONATION",
+            "Merek pada subdomain bukan root domain",
+            severity,
+            impact,
+            subdomain_impersonation["evidence"],
+            (
+                "PhishLab membandingkan subdomain dengan daftar domain terlindungi. "
+                "Kemunculan merek di sebelah kiri tidak menjadikan root domain tersebut resmi."
+            ),
+        )
+        decision_path.append(
+            f"Subdomain impersonation terdeteksi terhadap {subdomain_impersonation['protected_domain']}."
+        )
+    else:
+        add_signal(
+            signals,
+            "SUBDOMAIN_IMPERSONATION",
+            "Merek pada subdomain bukan root domain",
+            "pass",
+            0,
+            "Tidak ditemukan domain/merek terlindungi yang menyamar di subdomain domain lain.",
+            "Subdomain diperiksa terpisah dari root domain.",
+        )
+        decision_path.append("Subdomain impersonation: tidak ditemukan indikator kuat.")
+
+    # --------------------------------------------------------
+    # 4) Punycode + Visual Distance Score.
+    #    Bandingkan registrable label dengan protected brands.
+    # --------------------------------------------------------
+    visual_match = closest_visual_brand(hostname)
+    if visual_match:
+        metrics = visual_match["metrics"]
+        closest_domain = visual_match["safe_domain"]
+        exact_safe = root_domain == closest_domain
+        visual_score = metrics["score"]
+        lev_distance = metrics["levenshtein_distance"]
+        jw_score = metrics["jaro_winkler"]
+        candidate_label = visual_match["candidate_label"]
+        suffix_match = metrics["suffix_match"]
+
+        evidence = (
+            f"candidate='{candidate_label}', closest='{closest_domain}', "
+            f"visual_score={visual_score}/100, Levenshtein={lev_distance}, "
+            f"Jaro-Winkler={jw_score}/100, suffix_match={suffix_match}."
         )
 
-    # 3) VirusTotal
-    # Sinyal reputasi dinilai bertingkat agar satu vendor suspicious tidak
-    # langsung memaksa status BAHAYA.
+        if exact_safe:
+            add_signal(
+                signals,
+                "VISUAL_DISTANCE_SCORE",
+                "Visual Distance Score",
+                "pass",
+                0,
+                evidence,
+                "Root domain cocok persis dengan domain terlindungi; kemiripan tinggi adalah kecocokan sah.",
+            )
+            decision_path.append("Visual Distance: exact match dengan domain resmi.")
+        else:
+            # Threshold kuat: punycode/confusable/typo sangat dekat terhadap brand.
+            critical_visual = (
+                visual_score >= 96
+                or (lev_distance is not None and lev_distance <= 1 and visual_score >= 90)
+            )
+            suspicious_visual = (
+                visual_score >= 90
+                or (lev_distance is not None and lev_distance <= 2 and visual_score >= 84)
+            )
+
+            if critical_visual:
+                impact = 90 if is_punycode else 85
+                score += impact
+                local_minimum_status = "BAHAYA"
+                add_signal(
+                    signals,
+                    "VISUAL_DISTANCE_SCORE",
+                    "Visual Distance Score",
+                    "critical",
+                    impact,
+                    evidence,
+                    (
+                        "Setelah Punycode didekode dan karakter confusable dinormalisasi, domain sangat mirip "
+                        "dengan merek/domain terlindungi. Kombinasi Levenshtein dan Jaro-Winkler mengaktifkan rule kritis."
+                    ),
+                )
+                decision_path.append(
+                    f"Visual Distance sangat tinggi terhadap {closest_domain}; minimum status = BAHAYA."
+                )
+            elif suspicious_visual:
+                score += 60
+                if local_minimum_status != "BAHAYA":
+                    local_minimum_status = "MENCURIGAKAN"
+                add_signal(
+                    signals,
+                    "VISUAL_DISTANCE_SCORE",
+                    "Visual Distance Score",
+                    "warning",
+                    60,
+                    evidence,
+                    (
+                        "Domain cukup mirip dengan domain terlindungi sehingga ditandai untuk verifikasi tambahan, "
+                        "meskipun belum mencapai ambang kritis."
+                    ),
+                )
+                decision_path.append(
+                    f"Visual Distance tinggi terhadap {closest_domain}; minimum status = MENCURIGAKAN."
+                )
+            else:
+                add_signal(
+                    signals,
+                    "VISUAL_DISTANCE_SCORE",
+                    "Visual Distance Score",
+                    "info" if is_punycode else "pass",
+                    10 if is_punycode else 0,
+                    evidence,
+                    (
+                        "Punycode ada tetapi tidak cukup mirip dengan domain terlindungi."
+                        if is_punycode
+                        else "Tidak ditemukan kemiripan visual yang melewati ambang risiko."
+                    ),
+                )
+                if is_punycode:
+                    score += 10
+                decision_path.append("Visual Distance berada di bawah ambang phishing.")
+
+    if is_punycode:
+        decoded = decode_idna_hostname(hostname)
+        add_signal(
+            signals,
+            "PUNYCODE_DECODE",
+            "Dekode Punycode",
+            "info",
+            0,
+            f"ASCII='{hostname}' -> Unicode='{decoded}'.",
+            "Hostname IDNA didekode sebelum pengukuran kemiripan visual agar karakter homograph dapat dibandingkan.",
+        )
+        decision_path.append(f"Punycode didekode menjadi '{decoded}' untuk analisis visual.")
+
+    # Jika local rule sudah critical, tidak perlu menghubungi target lagi.
+    # VirusTotal tetap boleh dicek karena request dilakukan ke API VT, bukan ke target.
+
+    # --------------------------------------------------------
+    # 5) VirusTotal pada URL final, bukan shortener awal.
+    # --------------------------------------------------------
     vt_minimum_status = None
     vt_result = check_virustotal(final_url)
     if vt_result["available"] and vt_result["state"] == "REPORT_FOUND":
@@ -736,11 +1332,9 @@ def analyze_url(url):
             f"harmless={stats.get('harmless', 0)}, "
             f"undetected={stats.get('undetected', 0)}"
         )
-
         vt_assessment = evaluate_virustotal_stats(stats)
         vt_minimum_status = vt_assessment["minimum_status"]
         score += vt_assessment["score_impact"]
-
         add_signal(
             signals,
             "VIRUSTOTAL_REPUTATION",
@@ -751,23 +1345,9 @@ def analyze_url(url):
             vt_assessment["explanation"],
             source="VirusTotal",
         )
-
-        if vt_assessment["tier"] == "critical":
-            decision_path.append(
-                "VirusTotal: dukungan deteksi kuat; aturan kritis aktif dan minimum status = BAHAYA."
-            )
-        elif vt_assessment["tier"] == "elevated":
-            decision_path.append(
-                "VirusTotal: deteksi meningkat tetapi belum kritis; minimum status = MENCURIGAKAN."
-            )
-        elif vt_assessment["tier"] == "caution":
-            decision_path.append(
-                "VirusTotal: hanya 1–2 suspicious tanpa malicious; +15 dan minimum status = PERINGATAN."
-            )
-        else:
-            decision_path.append(
-                "VirusTotal: tidak ditemukan malicious/suspicious pada laporan yang tersedia."
-            )
+        decision_path.append(
+            f"VirusTotal menilai URL final dengan tier '{vt_assessment['tier']}'."
+        )
     elif vt_result["state"] == "NO_REPORT":
         add_signal(
             signals,
@@ -775,11 +1355,11 @@ def analyze_url(url):
             "Reputasi VirusTotal",
             "unknown",
             0,
-            "Belum ada laporan URL yang dapat digunakan.",
+            "Belum ada laporan URL final yang dapat digunakan.",
             "Ketiadaan laporan bukan bukti bahwa URL aman atau berbahaya.",
             source="VirusTotal",
         )
-        decision_path.append("VirusTotal: laporan URL belum tersedia.")
+        decision_path.append("VirusTotal: laporan URL final belum tersedia.")
     else:
         add_signal(
             signals,
@@ -793,54 +1373,12 @@ def analyze_url(url):
         )
         decision_path.append("VirusTotal tidak tersedia; keputusan tidak didasarkan pada kegagalan API.")
 
-    # 4) Struktur root domain
-    root_domain = get_root_domain(hostname)
-    if not root_domain:
-        score += 60
-        add_signal(
-            signals,
-            "DOMAIN_STRUCTURE",
-            "Struktur domain",
-            "warning",
-            60,
-            f"Root domain tidak dapat ditentukan dari hostname: {hostname}",
-            "Domain tanpa struktur registrable yang dapat diverifikasi diberi status mencurigakan.",
-        )
-        decision_path.append("Root domain tidak dapat diverifikasi; keputusan dasar = MENCURIGAKAN.")
-
-        # VirusTotal critical tetap memiliki prioritas tertinggi.
-        has_critical = any(signal["level"] == "critical" for signal in signals)
-        status = "BAHAYA" if has_critical else "MENCURIGAKAN"
-        return build_result(
-            status,
-            score,
-            normalized_url,
-            final_url,
-            hostname,
-            None,
-            redirect_chain,
-            signals,
-            decision_path,
-        )
-
-    add_signal(
-        signals,
-        "DOMAIN_STRUCTURE",
-        "Struktur domain",
-        "pass",
-        0,
-        f"Root domain teridentifikasi: {root_domain}",
-        "Public suffix dan domain registrable dapat ditentukan dengan tldextract.",
-    )
-    decision_path.append(f"Root domain berhasil ditentukan: {root_domain}.")
-
-    # 5) Whitelist resmi
-    is_verified_safe = root_domain in SAFE_DOMAINS
+    # --------------------------------------------------------
+    # 6) Whitelist root domain. Root domain saja yang dipercaya.
+    # --------------------------------------------------------
+    is_verified_safe = bool(root_domain and root_domain in SAFE_DOMAINS)
     if is_verified_safe:
-        # Whitelist tidak boleh "menghapus" sinyal reputasi URL aktif dari
-        # VirusTotal. Jika VT memberi caution/elevated, domain resmi hanya
-        # menjadi konteks pendukung dan tidak mengurangi skor.
-        safe_domain_impact = 0 if vt_minimum_status else -30
+        safe_domain_impact = 0 if (vt_minimum_status or local_minimum_status) else -30
         score += safe_domain_impact
         add_signal(
             signals,
@@ -848,18 +1386,10 @@ def analyze_url(url):
             "Daftar domain resmi",
             "pass",
             safe_domain_impact,
-            f"{root_domain} terdapat pada SAFE_DOMAINS.",
-            (
-                "Root domain cocok persis dengan domain resmi, tetapi indikator reputasi URL "
-                "yang aktif tetap dipertahankan."
-                if vt_minimum_status
-                else "Root domain cocok persis dengan domain yang sebelumnya ditetapkan sebagai domain resmi."
-            ),
+            f"Root domain final '{root_domain}' terdapat pada SAFE_DOMAINS.",
+            "Whitelist hanya diterapkan pada registrable/root domain, bukan pada teks yang muncul di subdomain.",
         )
-        decision_path.append(
-            "Root domain cocok persis dengan SAFE_DOMAINS"
-            + ("; sinyal VirusTotal aktif tidak dikurangi oleh whitelist." if vt_minimum_status else ".")
-        )
+        decision_path.append("Root domain final cocok dengan SAFE_DOMAINS.")
     else:
         score += 25
         add_signal(
@@ -868,62 +1398,31 @@ def analyze_url(url):
             "Daftar domain resmi",
             "warning",
             25,
-            f"{root_domain} tidak terdapat pada SAFE_DOMAINS.",
-            "Tidak berada di whitelist tidak otomatis berarti phishing; indikator ini hanya menunjukkan domain belum terverifikasi oleh daftar lokal PhishLab.",
+            f"Root domain final '{root_domain or hostname}' tidak terdapat pada SAFE_DOMAINS.",
+            "Tidak berada di whitelist tidak otomatis berarti phishing; ini hanya indikator domain belum terverifikasi lokal.",
         )
-        decision_path.append("Root domain tidak terdapat pada SAFE_DOMAINS.")
+        decision_path.append("Root domain final tidak terdapat pada SAFE_DOMAINS.")
 
-    # 6) Typosquatting. Untuk domain resmi, distance=0 sehingga tidak menjadi risiko.
-    closest_domain, distance = closest_safe_domain(root_domain)
-    typo_detected = distance is not None and 0 < distance <= 2
-
-    if typo_detected:
-        score += 85
-        add_signal(
-            signals,
-            "TYPOSQUATTING",
-            "Kemiripan nama domain",
-            "critical",
-            85,
-            f"Domain terdekat: {closest_domain}; Levenshtein distance={distance}.",
-            "Jarak edit 1–2 terhadap domain resmi dapat menunjukkan typo atau domain tiruan (typosquatting).",
-        )
-        decision_path.append(
-            f"Typosquatting: jarak terhadap {closest_domain} adalah {distance}; aturan bahaya aktif."
-        )
-    else:
-        add_signal(
-            signals,
-            "TYPOSQUATTING",
-            "Kemiripan nama domain",
-            "pass" if is_verified_safe else "info",
-            0,
-            (
-                "Cocok persis dengan domain resmi."
-                if distance == 0
-                else f"Domain resmi terdekat: {closest_domain}; Levenshtein distance={distance}."
-            ),
-            "Tidak ditemukan pola typosquatting dengan ambang jarak edit 1–2.",
-        )
-        decision_path.append("Typosquatting: tidak ada kecocokan dengan ambang jarak edit 1–2.")
-
-    # 7) Umur domain
-    age = get_domain_age(root_domain)
+    # --------------------------------------------------------
+    # 7) WHOIS umur root domain (jika tersedia).
+    # --------------------------------------------------------
+    age = get_domain_age(root_domain) if root_domain else None
     young_domain = age is not None and age <= 30
-
     if young_domain:
         score += 50
+        if local_minimum_status not in {"BAHAYA", "MENCURIGAKAN"}:
+            local_minimum_status = "MENCURIGAKAN"
         add_signal(
             signals,
             "DOMAIN_AGE",
             "Umur domain",
             "warning",
             50,
-            f"WHOIS memperkirakan umur domain sekitar {age} hari.",
-            "PhishLab menandai domain berumur 30 hari atau kurang sebagai indikator risiko tambahan.",
+            f"WHOIS memperkirakan umur root domain sekitar {age} hari.",
+            "Domain berumur 30 hari atau kurang menjadi indikator risiko tambahan.",
             source="WHOIS",
         )
-        decision_path.append(f"WHOIS: domain berumur {age} hari (<= 30 hari).")
+        decision_path.append(f"WHOIS: domain berumur {age} hari (<=30).")
     elif age is not None:
         add_signal(
             signals,
@@ -931,11 +1430,10 @@ def analyze_url(url):
             "Umur domain",
             "pass",
             0,
-            f"WHOIS memperkirakan umur domain sekitar {age} hari.",
-            "Umur domain berada di atas ambang domain baru PhishLab (30 hari).",
+            f"WHOIS memperkirakan umur root domain sekitar {age} hari.",
+            "Umur domain berada di atas ambang domain baru PhishLab.",
             source="WHOIS",
         )
-        decision_path.append(f"WHOIS: domain berumur {age} hari (> 30 hari).")
     else:
         add_signal(
             signals,
@@ -943,37 +1441,30 @@ def analyze_url(url):
             "Umur domain",
             "unknown",
             0,
-            "Tanggal pembuatan domain tidak tersedia dari WHOIS.",
+            "Tanggal pembuatan root domain tidak tersedia dari WHOIS.",
             "Ketiadaan data WHOIS tidak dianggap sebagai bukti bahaya.",
             source="WHOIS",
         )
-        decision_path.append("WHOIS: umur domain tidak dapat ditentukan.")
 
-    # 8) Final rule selection. Critical signal selalu menang.
-    has_critical = any(signal["level"] == "critical" for signal in signals)
-
-    if has_critical:
+    # --------------------------------------------------------
+    # 8) Final decision. Hard/critical local signals selalu menang.
+    # --------------------------------------------------------
+    has_critical = any(signal.get("level") == "critical" for signal in signals)
+    if has_critical or local_minimum_status == "BAHAYA" or vt_minimum_status == "BAHAYA":
         status = "BAHAYA"
-        decision_path.append("Final: ada indikator critical, sehingga status = BAHAYA.")
-    elif vt_minimum_status == "MENCURIGAKAN":
+        decision_path.append("Final: indikator critical aktif, status = BAHAYA.")
+    elif local_minimum_status == "MENCURIGAKAN" or vt_minimum_status == "MENCURIGAKAN":
         status = "MENCURIGAKAN"
-        decision_path.append(
-            "Final: reputasi VirusTotal memiliki sinyal meningkat, sehingga minimum status = MENCURIGAKAN."
-        )
-    elif young_domain:
-        status = "MENCURIGAKAN"
-        decision_path.append("Final: domain berumur <= 30 hari, status = MENCURIGAKAN.")
-    elif vt_minimum_status == "PERINGATAN":
+        decision_path.append("Final: minimal satu indikator kuat menetapkan status = MENCURIGAKAN.")
+    elif local_minimum_status == "PERINGATAN" or vt_minimum_status == "PERINGATAN":
         status = "PERINGATAN"
-        decision_path.append(
-            "Final: VirusTotal hanya memberi sinyal suspicious ringan; status = PERINGATAN, bukan BAHAYA."
-        )
+        decision_path.append("Final: terdapat indikator ringan, status = PERINGATAN.")
     elif is_verified_safe:
         status = "AMAN"
-        decision_path.append("Final: domain resmi terverifikasi dan tidak ada indikator risiko aktif, status = AMAN.")
+        decision_path.append("Final: root domain resmi dan tidak ada indikator aktif, status = AMAN.")
     else:
         status = "PERINGATAN"
-        decision_path.append("Final: domain tidak dikenal tanpa indikator critical, status = PERINGATAN.")
+        decision_path.append("Final: domain belum terverifikasi tanpa indikator critical, status = PERINGATAN.")
 
     return build_result(
         status,
@@ -1012,19 +1503,10 @@ def health_check():
     return jsonify({"status": "healthy", "service": "phishlab", "version": APP_VERSION}), 200
 
 
-@app.post("/api/check")
-@limiter.limit("10 per minute")
-def check_link():
-    data = request.get_json(silent=True) or {}
-
-    try:
-        normalized_url = normalize_url(data.get("url", ""))
-        result = analyze_url(normalized_url)
-    except ValueError as error:
-        return jsonify({"error": str(error)}), 400
-    except Exception:
-        logging.exception("Kesalahan saat memeriksa URL")
-        return jsonify({"error": "Terjadi kesalahan internal pada server."}), 500
+def run_url_scan(raw_url):
+    """Shared scan path untuk single scan dan batch scan."""
+    normalized_url = normalize_url(raw_url)
+    result = analyze_url(normalized_url)
 
     hostname = urllib.parse.urlsplit(normalized_url).hostname or "unknown"
     logging.info(
@@ -1033,8 +1515,81 @@ def check_link():
         result["status"],
         result["risk_score"],
     )
+    return result
+
+
+@app.post("/api/check")
+@limiter.limit("10 per minute")
+def check_link():
+    data = request.get_json(silent=True) or {}
+
+    try:
+        result = run_url_scan(data.get("url", ""))
+    except ValueError as error:
+        return jsonify({"error": str(error)}), 400
+    except Exception:
+        logging.exception("Kesalahan saat memeriksa URL")
+        return jsonify({"error": "Terjadi kesalahan internal pada server."}), 500
 
     return jsonify(result), 200
+
+
+@app.post("/api/batch/parse")
+@limiter.limit("12 per minute")
+def batch_parse_csv():
+    """Validasi dan ekstrak URL dari file CSV tanpa melakukan scan jaringan."""
+    uploaded = request.files.get("file")
+    if uploaded is None or not uploaded.filename:
+        return jsonify({"error": "Pilih file CSV terlebih dahulu."}), 400
+
+    if not uploaded.filename.lower().endswith(".csv"):
+        return jsonify({"error": "File harus berekstensi .csv."}), 400
+
+    try:
+        raw_bytes = uploaded.stream.read(MAX_BATCH_FILE_BYTES + 1)
+        urls = parse_batch_csv_bytes(raw_bytes)
+    except ValueError as error:
+        return jsonify({"error": str(error)}), 400
+    except Exception:
+        logging.exception("Kesalahan saat membaca CSV batch")
+        return jsonify({"error": "CSV tidak dapat diproses."}), 500
+
+    return jsonify({
+        "count": len(urls),
+        "max_urls": MAX_BATCH_URLS,
+        "items": urls,
+        "engine_version": APP_VERSION,
+    }), 200
+
+
+@app.post("/api/batch/check")
+@limiter.limit("120 per minute")
+def batch_check_url():
+    """
+    Scan satu URL dari antrean batch. Satu URL per request mencegah request
+    200+ URL berjalan terlalu lama dan terkena timeout worker Gunicorn.
+    """
+    data = request.get_json(silent=True) or {}
+    raw_url = data.get("url", "")
+
+    try:
+        result = run_url_scan(raw_url)
+    except ValueError as error:
+        return jsonify({
+            "error": str(error),
+            "input_url": raw_url,
+        }), 400
+    except Exception:
+        logging.exception("Kesalahan saat batch scan URL")
+        return jsonify({
+            "error": "Terjadi kesalahan internal pada server.",
+            "input_url": raw_url,
+        }), 500
+
+    return jsonify({
+        "summary": compact_batch_result(raw_url, result),
+        "detail": result,
+    }), 200
 
 
 @app.errorhandler(413)
