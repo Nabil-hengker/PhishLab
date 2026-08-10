@@ -3,223 +3,478 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>PhishLab</title>
+    <title>PhishLab - Explainable Phishing Detection</title>
     <style>
-        /* TEMA HACKLAB: Latar Hitam, Teks Monospace, Aksen Neon */
+        :root {
+            --bg: #050505;
+            --panel: rgba(10, 10, 10, 0.94);
+            --green: #00ff00;
+            --green-soft: #00aa00;
+            --red: #ff003c;
+            --yellow: #ffea00;
+            --cyan: #00e5ff;
+            --muted: #8a8a8a;
+            --border: #242424;
+        }
+
+        * { box-sizing: border-box; }
+
         body {
-            background-color: #050505;
-            color: #00ff00;
+            background-color: var(--bg);
+            color: var(--green);
             font-family: 'Courier New', Courier, monospace;
-            display: flex;
-            justify-content: center;
-            align-items: center;
-            height: 100vh;
+            min-height: 100vh;
             margin: 0;
-            background-image: radial-gradient(circle, #0a150a 10%, #000000 80%);
+            padding: 40px 16px;
+            background-image: radial-gradient(circle, #0a150a 10%, #000 80%);
         }
 
         .terminal-container {
-            background-color: rgba(10, 10, 10, 0.9);
-            border: 1px solid #00ff00;
+            background-color: var(--panel);
+            border: 1px solid var(--green);
             box-shadow: 0 0 20px rgba(0, 255, 0, 0.15);
-            padding: 40px 30px 30px 30px;
-            width: 90%;
-            max-width: 600px;
+            padding: 48px 30px 30px;
+            width: min(960px, 100%);
+            margin: 0 auto;
             position: relative;
         }
 
-        /* Pita "Terminal" di bagian atas */
         .terminal-header {
-            background-color: #00ff00;
+            background-color: var(--green);
             color: #000;
-            padding: 5px 10px;
+            padding: 6px 10px;
             font-size: 14px;
             font-weight: bold;
             position: absolute;
             top: 0;
             left: 0;
             width: 100%;
-            box-sizing: border-box;
             text-transform: uppercase;
         }
 
         h1 {
-            margin-top: 10px;
+            margin: 4px 0 8px;
             font-size: 22px;
             text-transform: uppercase;
             letter-spacing: 2px;
             text-shadow: 0 0 5px rgba(0, 255, 0, 0.5);
         }
 
-        p {
-            color: #777;
+        .subtitle {
+            color: var(--muted);
             font-size: 14px;
-            margin-bottom: 25px;
+            margin: 0 0 25px;
             line-height: 1.6;
         }
 
         .input-group {
-            display: flex;
-            flex-direction: column;
-            gap: 15px;
+            display: grid;
+            grid-template-columns: 1fr 160px;
+            gap: 12px;
         }
 
-        /* Kotak Input bergaya Command Prompt */
         input[type="text"] {
             background-color: #000;
-            color: #00ff00;
+            color: var(--green);
             border: 1px solid #333;
             padding: 15px;
-            font-family: 'Courier New', Courier, monospace;
+            font: inherit;
             font-size: 16px;
             outline: none;
-            transition: 0.3s;
+            min-width: 0;
         }
 
         input[type="text"]:focus {
-            border-color: #00ff00;
+            border-color: var(--green);
             box-shadow: 0 0 10px rgba(0, 255, 0, 0.3);
         }
 
-        input::placeholder {
-            color: #004400;
-        }
+        input::placeholder { color: #005800; }
 
-        /* Tombol Eksekusi bergaya Hacker */
         button {
             background-color: transparent;
-            color: #00ff00;
-            border: 1px solid #00ff00;
+            color: var(--green);
+            border: 1px solid var(--green);
             padding: 15px;
-            font-family: 'Courier New', Courier, monospace;
-            font-size: 16px;
+            font: inherit;
             font-weight: bold;
             cursor: pointer;
             text-transform: uppercase;
-            transition: all 0.3s ease;
+            transition: all .2s ease;
         }
 
         button:hover {
-            background-color: #00ff00;
+            background-color: var(--green);
             color: #000;
             box-shadow: 0 0 15px rgba(0, 255, 0, 0.4);
         }
 
         button:disabled {
             border-color: #333;
-            color: #333;
+            color: #444;
             cursor: not-allowed;
-            box-shadow: none;
         }
 
         #result {
-            margin-top: 25px;
-            padding: 20px;
-            border: 1px dashed #333;
             display: none;
-            font-size: 15px;
-            font-weight: bold;
+            margin-top: 25px;
+            border: 1px dashed #333;
+            background: #000;
+        }
+
+        .result-head { padding: 20px; }
+
+        .result-title-row {
+            display: flex;
+            justify-content: space-between;
+            gap: 16px;
+            align-items: flex-start;
+            flex-wrap: wrap;
+        }
+
+        .status-title {
+            margin: 0;
+            font-size: 20px;
+        }
+
+        .risk-badge {
+            border: 1px solid currentColor;
+            padding: 6px 10px;
+            font-size: 13px;
+            white-space: nowrap;
+        }
+
+        .message {
+            color: #d6d6d6;
             line-height: 1.6;
-            background-color: #000;
+            margin: 14px 0 0;
         }
 
-        /* KELAS WARNA KHUSUS TEMA GELAP (Mengabaikan warna pastel dari Backend) */
-        .status-aman {
-            border-color: #00ff00 !important;
-            color: #00ff00;
-            text-shadow: 0 0 5px rgba(0, 255, 0, 0.4);
+        .risk-meter {
+            height: 10px;
+            border: 1px solid #333;
+            margin-top: 18px;
+            background: #090909;
+            overflow: hidden;
         }
 
-        .status-bahaya {
-            border-color: #ff003c !important;
-            color: #ff003c;
-            text-shadow: 0 0 8px rgba(255, 0, 60, 0.6);
-            background-color: rgba(255, 0, 60, 0.05) !important;
+        .risk-meter > div {
+            height: 100%;
+            width: 0;
+            background: currentColor;
+            transition: width .4s ease;
         }
 
-        .status-waspada {
-            border-color: #ffea00 !important;
-            color: #ffea00;
-            text-shadow: 0 0 5px rgba(255, 234, 0, 0.4);
+        .section {
+            border-top: 1px solid var(--border);
+            padding: 18px 20px;
         }
 
-        /* Efek Kursor Berkedip */
-        .blink {
-            animation: blink-animation 1s steps(2, start) infinite;
+        .section h2 {
+            font-size: 14px;
+            margin: 0 0 12px;
+            text-transform: uppercase;
+            letter-spacing: 1px;
         }
-        @keyframes blink-animation {
-            to { visibility: hidden; }
+
+        .metadata-grid {
+            display: grid;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 10px;
+        }
+
+        .meta-item {
+            border: 1px solid var(--border);
+            padding: 10px;
+            overflow-wrap: anywhere;
+        }
+
+        .meta-key {
+            display: block;
+            color: var(--muted);
+            font-size: 11px;
+            margin-bottom: 5px;
+            text-transform: uppercase;
+        }
+
+        .meta-value { color: #ddd; font-size: 13px; }
+
+        .signal-list { display: grid; gap: 10px; }
+
+        .signal {
+            border: 1px solid var(--border);
+            padding: 12px;
+            color: #d0d0d0;
+        }
+
+        .signal-top {
+            display: flex;
+            justify-content: space-between;
+            gap: 10px;
+            margin-bottom: 8px;
+            flex-wrap: wrap;
+        }
+
+        .signal-title { font-weight: bold; color: #fff; }
+        .signal-impact { font-size: 12px; }
+        .signal-evidence { margin: 6px 0; color: #fff; overflow-wrap: anywhere; }
+        .signal-explanation { color: var(--muted); line-height: 1.5; font-size: 13px; }
+        .signal-source { color: #5d5d5d; font-size: 11px; margin-top: 8px; }
+
+        .level-critical { border-left: 4px solid var(--red); }
+        .level-warning { border-left: 4px solid var(--yellow); }
+        .level-pass { border-left: 4px solid var(--green); }
+        .level-info { border-left: 4px solid var(--cyan); }
+        .level-unknown { border-left: 4px solid #777; }
+
+        .trace, .recommendations {
+            margin: 0;
+            padding-left: 22px;
+            color: #ccc;
+            line-height: 1.65;
+        }
+
+        .trace li, .recommendations li { margin-bottom: 7px; }
+
+        details {
+            color: #ccc;
+        }
+
+        summary {
+            cursor: pointer;
+            color: var(--cyan);
+            user-select: none;
+        }
+
+        .redirect-item {
+            margin-top: 10px;
+            border-left: 2px solid #444;
+            padding-left: 10px;
+            color: var(--muted);
+            overflow-wrap: anywhere;
+        }
+
+        .score-note {
+            color: #777;
+            font-size: 12px;
+            line-height: 1.5;
+            margin-top: 10px;
+        }
+
+        .status-aman { color: var(--green); border-color: var(--green) !important; }
+        .status-bahaya { color: var(--red); border-color: var(--red) !important; }
+        .status-waspada { color: var(--yellow); border-color: var(--yellow) !important; }
+
+        .blink { animation: blink-animation 1s steps(2, start) infinite; }
+        @keyframes blink-animation { to { visibility: hidden; } }
+
+        @media (max-width: 680px) {
+            body { padding: 16px 10px; }
+            .terminal-container { padding: 46px 16px 18px; }
+            .input-group { grid-template-columns: 1fr; }
+            .metadata-grid { grid-template-columns: 1fr; }
         }
     </style>
 </head>
 <body>
+<div class="terminal-container">
+    <div class="terminal-header">root@phishlab:~# phish-scanner --explain</div>
 
-    <div class="terminal-container">
-        <div class="terminal-header">root@phishlab:~# phish-scanner --gui</div>
-        
-        <h1>>_ Sistem Deteksi Phishing</h1>
-        <p>Akses ke database keamanan global. Masukkan URL target di bawah untuk mendeteksi manipulasi domain, typosquatting, atau serangan homograph.</p>
-        
-        <div class="input-group">
-            <input type="text" id="urlInput" placeholder="TARGET_URL: e.g. klikbca.com.xyz" autocomplete="off" spellcheck="false">
-            <button id="checkBtn" onclick="checkUrl()">SCAN</button>
-        </div>
+    <h1>&gt;_ Sistem Deteksi Phishing</h1>
+    <p class="subtitle">
+        Scanner berbasis aturan dengan explainability: status, skor risiko heuristik,
+        bukti per indikator, jejak keputusan, redirect, dan rekomendasi tindakan.
+    </p>
 
-        <div id="result"></div>
+    <div class="input-group">
+        <input
+            type="text"
+            id="urlInput"
+            placeholder="TARGET_URL: e.g. example.com"
+            autocomplete="off"
+            spellcheck="false"
+        >
+        <button id="checkBtn" type="button">SCAN + EXPLAIN</button>
     </div>
 
-    <script>
-        async function checkUrl() {
-            const url = document.getElementById('urlInput').value;
-            const btn = document.getElementById('checkBtn');
-            const resultBox = document.getElementById('result');
+    <div id="result" aria-live="polite"></div>
+</div>
 
-            if (!url) {
-                alert("[ERROR] TARGET_URL KOSONG. PROSES DIBATALKAN.");
-                return;
-            }
+<script>
+    const urlInput = document.getElementById('urlInput');
+    const checkBtn = document.getElementById('checkBtn');
+    const resultBox = document.getElementById('result');
 
-            // Animasi loading ala terminal
-            btn.innerHTML = "SCANNING<span class='blink'>_</span>";
-            btn.disabled = true;
-            resultBox.style.display = "none";
-            resultBox.className = ""; // Reset class sebelumnya
+    checkBtn.addEventListener('click', checkUrl);
+    urlInput.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') checkUrl();
+    });
 
-            try {
-                const response = await fetch('/api/check', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ url: url })
-                });
+    function element(tag, className, text) {
+        const node = document.createElement(tag);
+        if (className) node.className = className;
+        if (text !== undefined && text !== null) node.textContent = text;
+        return node;
+    }
 
-                const data = await response.json();
+    function statusClass(status) {
+        if (status === 'AMAN') return 'status-aman';
+        if (status === 'BAHAYA') return 'status-bahaya';
+        return 'status-waspada';
+    }
 
-                if (response.ok) {
-                    resultBox.style.display = "block";
-                    
-                    // Kita abaikan data.color dari backend, gunakan CSS class dari Frontend
-                    if (data.status === "AMAN") {
-                        resultBox.classList.add("status-aman");
-                        resultBox.innerHTML = ">_ STATUS: OK.<br><br>" + data.message;
-                    } else if (data.status === "BAHAYA") {
-                        resultBox.classList.add("status-bahaya");
-                        resultBox.innerHTML = ">_ STATUS: CRITICAL THREAT DETECTED!<br><br>" + data.message;
-                    } else {
-                        // Untuk MENCURIGAKAN atau PERINGATAN
-                        resultBox.classList.add("status-waspada");
-                        resultBox.innerHTML = ">_ STATUS: WARNING.<br><br>" + data.message;
-                    }
-                } else {
-                    alert("[SYSTEM FAULT] " + data.error);
-                }
-            } catch (error) {
-                alert("[CONNECTION_LOST] Gagal menghubungi server pusat keamanan.");
-            } finally {
-                btn.innerHTML = "SCAN";
-                btn.disabled = false;
-            }
+    function renderMetadata(metadata) {
+        const section = element('section', 'section');
+        section.appendChild(element('h2', '', '> Target Metadata'));
+        const grid = element('div', 'metadata-grid');
+
+        const entries = [
+            ['Normalized URL', metadata.normalized_url || '-'],
+            ['Final URL', metadata.final_url || '-'],
+            ['Hostname', metadata.hostname || '-'],
+            ['Root Domain', metadata.root_domain || '-'],
+            ['Redirect Count', String(metadata.redirect_count ?? 0)],
+        ];
+
+        entries.forEach(([key, value]) => {
+            const item = element('div', 'meta-item');
+            item.appendChild(element('span', 'meta-key', key));
+            item.appendChild(element('span', 'meta-value', value));
+            grid.appendChild(item);
+        });
+
+        section.appendChild(grid);
+        return section;
+    }
+
+    function renderSignals(signals) {
+        const section = element('section', 'section');
+        section.appendChild(element('h2', '', '> Why this result?'));
+        const list = element('div', 'signal-list');
+
+        (signals || []).forEach(signal => {
+            const card = element('article', `signal level-${signal.level || 'unknown'}`);
+            const top = element('div', 'signal-top');
+            top.appendChild(element('span', 'signal-title', signal.title || signal.code));
+
+            const impact = Number(signal.score_impact || 0);
+            const impactText = impact > 0 ? `+${impact}` : `${impact}`;
+            top.appendChild(element('span', 'signal-impact', `score impact: ${impactText}`));
+            card.appendChild(top);
+
+            card.appendChild(element('div', 'signal-evidence', signal.evidence || '-'));
+            card.appendChild(element('div', 'signal-explanation', signal.explanation || '-'));
+            card.appendChild(element('div', 'signal-source', `source: ${signal.source || 'local'}`));
+            list.appendChild(card);
+        });
+
+        section.appendChild(list);
+        return section;
+    }
+
+    function renderTrace(decisionPath) {
+        const section = element('section', 'section');
+        section.appendChild(element('h2', '', '> Decision Trace'));
+        const list = element('ol', 'trace');
+        (decisionPath || []).forEach(step => list.appendChild(element('li', '', step)));
+        section.appendChild(list);
+        return section;
+    }
+
+    function renderRedirects(redirectChain) {
+        const section = element('section', 'section');
+        const details = element('details');
+        details.appendChild(element('summary', '', `Redirect trace (${(redirectChain || []).length})`));
+
+        if (!redirectChain || redirectChain.length === 0) {
+            details.appendChild(element('div', 'redirect-item', 'Tidak ada redirect yang tercatat.'));
+        } else {
+            redirectChain.forEach((item, index) => {
+                const block = element('div', 'redirect-item');
+                block.appendChild(element('div', '', `#${index + 1} HTTP ${item.status_code}`));
+                block.appendChild(element('div', '', `FROM: ${item.from}`));
+                block.appendChild(element('div', '', `TO: ${item.to}`));
+                details.appendChild(block);
+            });
         }
-    </script>
 
+        section.appendChild(details);
+        return section;
+    }
+
+    function renderRecommendations(recommendations) {
+        const section = element('section', 'section');
+        section.appendChild(element('h2', '', '> Recommended Action'));
+        const list = element('ul', 'recommendations');
+        (recommendations || []).forEach(item => list.appendChild(element('li', '', item)));
+        section.appendChild(list);
+        return section;
+    }
+
+    function renderResult(data) {
+        resultBox.replaceChildren();
+        resultBox.className = statusClass(data.status);
+        resultBox.style.display = 'block';
+
+        const head = element('div', 'result-head');
+        const titleRow = element('div', 'result-title-row');
+        titleRow.appendChild(element('h2', 'status-title', `>_ STATUS: ${data.status}`));
+        titleRow.appendChild(
+            element('div', 'risk-badge', `RISK ${data.risk_score}/100 · ${data.risk_label}`)
+        );
+        head.appendChild(titleRow);
+        head.appendChild(element('div', 'message', data.message));
+
+        const meter = element('div', 'risk-meter');
+        const fill = element('div');
+        fill.style.width = `${Math.max(0, Math.min(100, Number(data.risk_score) || 0))}%`;
+        meter.appendChild(fill);
+        head.appendChild(meter);
+
+        if (data.explainability?.score_note) {
+            head.appendChild(element('div', 'score-note', data.explainability.score_note));
+        }
+
+        resultBox.appendChild(head);
+        resultBox.appendChild(renderMetadata(data.metadata || {}));
+        resultBox.appendChild(renderSignals(data.explainability?.signals || []));
+        resultBox.appendChild(renderTrace(data.explainability?.decision_path || []));
+        resultBox.appendChild(renderRedirects(data.explainability?.redirect_chain || []));
+        resultBox.appendChild(renderRecommendations(data.explainability?.recommendations || []));
+    }
+
+    async function checkUrl() {
+        const url = urlInput.value.trim();
+        if (!url) {
+            alert('[ERROR] TARGET_URL KOSONG. PROSES DIBATALKAN.');
+            return;
+        }
+
+        checkBtn.innerHTML = "SCANNING<span class='blink'>_</span>";
+        checkBtn.disabled = true;
+        resultBox.style.display = 'none';
+        resultBox.className = '';
+
+        try {
+            const response = await fetch('/api/check', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ url })
+            });
+
+            const data = await response.json();
+            if (!response.ok) {
+                throw new Error(data.error || 'Permintaan gagal.');
+            }
+
+            renderResult(data);
+        } catch (error) {
+            alert(`[SYSTEM FAULT] ${error.message || 'Gagal menghubungi server.'}`);
+        } finally {
+            checkBtn.textContent = 'SCAN + EXPLAIN';
+            checkBtn.disabled = false;
+        }
+    }
+</script>
 </body>
 </html>
