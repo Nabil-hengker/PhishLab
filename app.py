@@ -24,7 +24,7 @@ from flask_limiter.util import get_remote_address
 # ============================================================
 load_dotenv()
 
-APP_VERSION = "1.4.0-redirect-subdomain-visual"
+APP_VERSION = "1.5.0-protected-domain-reference"
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
@@ -44,7 +44,10 @@ logging.basicConfig(
     format="%(asctime)s - %(levelname)s - %(message)s",
 )
 
-SAFE_DOMAINS = {
+# Referensi domain/brand yang ingin dilindungi dari impersonation.
+# BUKAN whitelist keamanan dan BUKAN daftar semua domain aman di internet.
+# Domain yang tidak ada di sini tidak mendapat penalti.
+PROTECTED_DOMAINS = {
     "google.com",
     "facebook.com",
     "instagram.com",
@@ -55,7 +58,7 @@ SAFE_DOMAINS = {
     "microsoft.com",
     "github.com",
     "twitter.com",
-    "fikom.umi.ac.id",
+    "umi.ac.id",
     "paypal.com",
     "whatsapp.com",
     "amazon.com",
@@ -193,8 +196,14 @@ def build_recommendations(status):
 
 def status_message(status):
     messages = {
-        "AMAN": "✅ Tidak ditemukan indikator kritis dan domain termasuk daftar resmi terverifikasi PhishLab.",
-        "PERINGATAN": "⚠️ Domain tidak termasuk daftar resmi PhishLab. Tidak ada indikator kritis yang terdeteksi, tetapi legitimasi situs belum dapat dipastikan.",
+        "AMAN": (
+            "✅ Tidak ditemukan indikator risiko aktif pada pemeriksaan yang tersedia. "
+            "Status ini bukan jaminan absolut bahwa situs pasti aman."
+        ),
+        "PERINGATAN": (
+            "⚠️ Ditemukan indikator ringan yang memerlukan perhatian, tetapi belum cukup kuat "
+            "untuk mengklasifikasikan URL sebagai mencurigakan atau berbahaya."
+        ),
         "MENCURIGAKAN": "⚠️ Ditemukan indikator yang meningkatkan risiko. Lakukan verifikasi tambahan sebelum berinteraksi dengan situs.",
         "BAHAYA": "🚨 Ditemukan indikator berisiko tinggi yang konsisten dengan pola phishing atau reputasi berbahaya.",
     }
@@ -529,9 +538,9 @@ def closest_visual_domain(candidate_domain):
     if not candidate_domain:
         return None
     matches = []
-    for safe_domain in SAFE_DOMAINS:
-        metrics = visual_distance(candidate_domain, safe_domain)
-        matches.append((safe_domain, metrics))
+    for protected_domain in PROTECTED_DOMAINS:
+        metrics = visual_distance(candidate_domain, protected_domain)
+        matches.append((protected_domain, metrics))
     return max(matches, key=lambda item: item[1]["score"]) if matches else None
 
 
@@ -549,7 +558,7 @@ def analyze_subdomain_impersonation(hostname):
     subdomain_lower = decode_idna_hostname(subdomain)
     subdomain_compact = re.sub(r"[^a-z0-9]", "", visual_skeleton(subdomain_lower))
 
-    for protected in SAFE_DOMAINS:
+    for protected in PROTECTED_DOMAINS:
         if protected == root_domain:
             continue
         protected_parts = extract_domain_parts(protected)
@@ -964,13 +973,13 @@ def get_root_domain(hostname):
     return f"{extracted.domain}.{extracted.suffix}".lower()
 
 
-def closest_safe_domain(root_domain):
+def closest_protected_domain(root_domain):
     if not root_domain:
         return None, None
 
     distances = [
-        (safe_domain, Levenshtein.distance(root_domain, safe_domain))
-        for safe_domain in SAFE_DOMAINS
+        (protected_domain, Levenshtein.distance(root_domain, protected_domain))
+        for protected_domain in PROTECTED_DOMAINS
     ]
     return min(distances, key=lambda item: item[1])
 
@@ -983,16 +992,16 @@ def closest_visual_brand(hostname):
 
     candidate_label = decode_idna_hostname(parts["domain"])
     matches = []
-    for safe_domain in SAFE_DOMAINS:
-        safe_parts = extract_domain_parts(safe_domain)
-        if not safe_parts["domain"]:
+    for protected_domain in PROTECTED_DOMAINS:
+        protected_parts = extract_domain_parts(protected_domain)
+        if not protected_parts["domain"]:
             continue
-        reference_label = decode_idna_hostname(safe_parts["domain"])
+        reference_label = decode_idna_hostname(protected_parts["domain"])
         metrics = visual_distance(candidate_label, reference_label)
-        metrics["suffix_match"] = bool(parts["suffix"] and parts["suffix"] == safe_parts["suffix"])
+        metrics["suffix_match"] = bool(parts["suffix"] and parts["suffix"] == protected_parts["suffix"])
         matches.append(
             {
-                "safe_domain": safe_domain,
+                "protected_domain": protected_domain,
                 "candidate_label": candidate_label,
                 "reference_label": reference_label,
                 "metrics": metrics,
@@ -1012,7 +1021,7 @@ def analyze_url(url):
     3. Pisahkan subdomain/domain/suffix dengan tldextract.
     4. Analisis subdomain impersonation.
     5. Decode Punycode + Visual Distance (Levenshtein + Jaro-Winkler).
-    6. Reputasi VirusTotal, whitelist, dan umur domain.
+    6. Reputasi VirusTotal, protected-domain reference, dan umur domain.
 
     Risk score tetap heuristik dan bukan probabilitas statistik.
     """
@@ -1211,8 +1220,8 @@ def analyze_url(url):
     visual_match = closest_visual_brand(hostname)
     if visual_match:
         metrics = visual_match["metrics"]
-        closest_domain = visual_match["safe_domain"]
-        exact_safe = root_domain == closest_domain
+        closest_domain = visual_match["protected_domain"]
+        exact_protected = root_domain == closest_domain
         visual_score = metrics["score"]
         lev_distance = metrics["levenshtein_distance"]
         jw_score = metrics["jaro_winkler"]
@@ -1225,7 +1234,7 @@ def analyze_url(url):
             f"Jaro-Winkler={jw_score}/100, suffix_match={suffix_match}."
         )
 
-        if exact_safe:
+        if exact_protected:
             add_signal(
                 signals,
                 "VISUAL_DISTANCE_SCORE",
@@ -1235,7 +1244,7 @@ def analyze_url(url):
                 evidence,
                 "Root domain cocok persis dengan domain terlindungi; kemiripan tinggi adalah kecocokan sah.",
             )
-            decision_path.append("Visual Distance: exact match dengan domain resmi.")
+            decision_path.append("Visual Distance: exact match dengan domain terlindungi.")
         else:
             # Threshold kuat: punycode/confusable/typo sangat dekat terhadap brand.
             critical_visual = (
@@ -1374,34 +1383,45 @@ def analyze_url(url):
         decision_path.append("VirusTotal tidak tersedia; keputusan tidak didasarkan pada kegagalan API.")
 
     # --------------------------------------------------------
-    # 6) Whitelist root domain. Root domain saja yang dipercaya.
+    # 6) Protected-domain reference.
+    #    PENTING: daftar ini BUKAN whitelist classifier.
+    #    Domain yang tidak ada di daftar tidak mendapat penalti apa pun.
+    #    Daftar hanya menjadi referensi untuk deteksi impersonation,
+    #    typosquatting, homograph, dan Visual Distance.
     # --------------------------------------------------------
-    is_verified_safe = bool(root_domain and root_domain in SAFE_DOMAINS)
-    if is_verified_safe:
-        safe_domain_impact = 0 if (vt_minimum_status or local_minimum_status) else -30
-        score += safe_domain_impact
+    is_protected_reference = bool(root_domain and root_domain in PROTECTED_DOMAINS)
+    if is_protected_reference:
         add_signal(
             signals,
-            "SAFE_DOMAIN",
-            "Daftar domain resmi",
+            "PROTECTED_DOMAIN_REFERENCE",
+            "Referensi domain terlindungi",
             "pass",
-            safe_domain_impact,
-            f"Root domain final '{root_domain}' terdapat pada SAFE_DOMAINS.",
-            "Whitelist hanya diterapkan pada registrable/root domain, bukan pada teks yang muncul di subdomain.",
+            0,
+            f"Root domain final '{root_domain}' terdapat pada PROTECTED_DOMAINS.",
+            (
+                "Domain ini dikenal sebagai referensi brand/domain terlindungi. "
+                "Kecocokan ini tidak mengurangi skor dan tidak membypass pemeriksaan lain."
+            ),
         )
-        decision_path.append("Root domain final cocok dengan SAFE_DOMAINS.")
+        decision_path.append(
+            "Root domain final terdapat pada PROTECTED_DOMAINS; tidak ada bonus atau bypass keamanan."
+        )
     else:
-        score += 25
         add_signal(
             signals,
-            "SAFE_DOMAIN",
-            "Daftar domain resmi",
-            "warning",
-            25,
-            f"Root domain final '{root_domain or hostname}' tidak terdapat pada SAFE_DOMAINS.",
-            "Tidak berada di whitelist tidak otomatis berarti phishing; ini hanya indikator domain belum terverifikasi lokal.",
+            "PROTECTED_DOMAIN_REFERENCE",
+            "Referensi domain terlindungi",
+            "info",
+            0,
+            f"Root domain final '{root_domain or hostname}' tidak terdapat pada PROTECTED_DOMAINS.",
+            (
+                "Ketiadaan domain dari daftar referensi adalah kondisi netral. "
+                "PhishLab tidak menambah risk score hanya karena sebuah domain belum tercantum di daftar."
+            ),
         )
-        decision_path.append("Root domain final tidak terdapat pada SAFE_DOMAINS.")
+        decision_path.append(
+            "Root domain final tidak terdapat pada PROTECTED_DOMAINS; kondisi ini netral (impact 0)."
+        )
 
     # --------------------------------------------------------
     # 7) WHOIS umur root domain (jika tersedia).
@@ -1459,12 +1479,12 @@ def analyze_url(url):
     elif local_minimum_status == "PERINGATAN" or vt_minimum_status == "PERINGATAN":
         status = "PERINGATAN"
         decision_path.append("Final: terdapat indikator ringan, status = PERINGATAN.")
-    elif is_verified_safe:
-        status = "AMAN"
-        decision_path.append("Final: root domain resmi dan tidak ada indikator aktif, status = AMAN.")
     else:
-        status = "PERINGATAN"
-        decision_path.append("Final: domain belum terverifikasi tanpa indikator critical, status = PERINGATAN.")
+        status = "AMAN"
+        decision_path.append(
+            "Final: tidak ada indikator risiko aktif yang melewati ambang; status = AMAN. "
+            "Keanggotaan PROTECTED_DOMAINS tidak digunakan sebagai syarat status AMAN."
+        )
 
     return build_result(
         status,
