@@ -417,7 +417,7 @@
 <div class="terminal-container">
     <div class="terminal-header">root@phishlab:~# phish-scanner --explain</div>
 
-    <h1>&gt;_ Sistem Pendeteksi Phishing</h1>
+    <h1>&gt;_ Sistem Deteksi Phishing</h1>
     <p class="subtitle">
         Scanner berbasis aturan dengan explainability: status, skor risiko heuristik,
         bukti per indikator, jejak keputusan, redirect, dan rekomendasi tindakan.
@@ -441,6 +441,7 @@
         <p class="batch-help">
             Upload CSV berisi kolom <strong>url</strong> (juga menerima link/target_url/website) atau URL pada kolom pertama.
             Scanner memproses URL secara bertahap agar batch 200+ tidak membuat satu request panjang yang terkena timeout.
+            Kolom penelitian seperti <strong>ground_truth</strong>, category, source, dan attack_type dipertahankan saat export.
             Batas default: 2.000 URL per file.
         </p>
 
@@ -478,8 +479,10 @@
                     <tr>
                         <th>#</th>
                         <th>Input URL</th>
+                        <th>Ground Truth</th>
                         <th>Status</th>
                         <th>Risk</th>
+                        <th>Time (ms)</th>
                         <th>Root Domain</th>
                         <th>VT M/S</th>
                         <th>Alasan Utama</th>
@@ -763,10 +766,14 @@
 
     function createBatchRow(record, index) {
         const row = document.createElement('tr');
+        const metadata = record.item.metadata || {};
+        const groundTruth = metadata.ground_truth || metadata.label || '-';
         const fields = [
             String(index + 1),
             record.item.url,
+            groundTruth,
             'PENDING',
+            '-',
             '-',
             '-',
             '-',
@@ -774,7 +781,7 @@
         ];
 
         fields.forEach((value, fieldIndex) => {
-            const cell = element('td', fieldIndex === 1 ? 'batch-url-cell' : (fieldIndex === 6 ? 'batch-reason-cell' : ''), value);
+            const cell = element('td', fieldIndex === 1 ? 'batch-url-cell' : (fieldIndex === 8 ? 'batch-reason-cell' : ''), value);
             row.appendChild(cell);
         });
 
@@ -798,22 +805,23 @@
     function updateBatchRow(record) {
         const cells = record.row.children;
         if (record.error) {
-            cells[2].textContent = 'ERROR';
-            cells[2].className = 'batch-error';
-            cells[6].textContent = record.error;
+            cells[3].textContent = 'ERROR';
+            cells[3].className = 'batch-error';
+            cells[8].textContent = `${record.errorType ? record.errorType + ': ' : ''}${record.error}`;
             return;
         }
 
         const summary = record.summary;
-        cells[2].textContent = summary.status || '-';
-        cells[2].className = batchStatusClass(summary.status);
-        cells[3].textContent = `${summary.risk_score ?? '-'} / 100`;
-        cells[4].textContent = summary.root_domain || '-';
+        cells[3].textContent = summary.status || '-';
+        cells[3].className = batchStatusClass(summary.status);
+        cells[4].textContent = `${summary.risk_score ?? '-'} / 100`;
+        cells[5].textContent = summary.processing_time_ms ?? '-';
+        cells[6].textContent = summary.root_domain || '-';
         const vt = summary.virustotal || {};
         const malicious = vt.malicious ?? '-';
         const suspicious = vt.suspicious ?? '-';
-        cells[5].textContent = `${malicious} / ${suspicious}`;
-        cells[6].textContent = (summary.primary_reasons || []).join('; ') || 'Tidak ada indikator warning/critical.';
+        cells[7].textContent = `${malicious} / ${suspicious}`;
+        cells[8].textContent = (summary.primary_reasons || []).join('; ') || 'Tidak ada indikator warning/critical.';
         record.detailBtn.disabled = !record.detail;
     }
 
@@ -840,7 +848,11 @@
             await sleep(3000);
             return requestBatchScan(item, false);
         }
-        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        if (!response.ok) {
+            const error = new Error(data.error || `HTTP ${response.status}`);
+            error.errorType = data.error_type || `HTTP_${response.status}`;
+            throw error;
+        }
         return data;
     }
 
@@ -851,8 +863,8 @@
 
             const item = batchState.items[index];
             const record = batchState.records[index];
-            record.row.children[2].textContent = 'SCANNING';
-            record.row.children[6].textContent = 'Menganalisis URL...';
+            record.row.children[3].textContent = 'SCANNING';
+            record.row.children[8].textContent = 'Menganalisis URL...';
 
             try {
                 const data = await requestBatchScan(item);
@@ -860,6 +872,7 @@
                 record.detail = data.detail;
             } catch (error) {
                 record.error = error.message || 'Scan gagal.';
+                record.errorType = error.errorType || 'CLIENT_ERROR';
             } finally {
                 record.done = true;
                 batchState.completed += 1;
@@ -891,7 +904,7 @@
             const parsed = await parseBatchCsv(file);
 
             batchState.items = parsed.items || [];
-            batchState.records = batchState.items.map(item => ({ item, done: false, summary: null, detail: null, error: null }));
+            batchState.records = batchState.items.map(item => ({ item, done: false, summary: null, detail: null, error: null, errorType: null }));
             batchState.nextIndex = 0;
             batchState.completed = 0;
             resetBatchUi(batchState.items.length);
@@ -931,20 +944,51 @@
         if (!finished.length) return;
 
         const header = [
-            'row', 'input_url', 'status', 'risk_score', 'risk_label', 'normalized_url',
-            'final_url', 'root_domain', 'redirect_count', 'vt_malicious', 'vt_suspicious',
-            'vt_harmless', 'vt_undetected', 'primary_reasons', 'error', 'engine_version'
+            'row', 'input_url',
+            'ground_truth', 'label', 'category', 'source', 'attack_type', 'dataset_split', 'dataset_metadata_json',
+            'status', 'risk_score', 'risk_label', 'processing_time_ms', 'scan_timestamp_utc',
+            'normalized_url', 'final_url', 'root_domain', 'redirect_count',
+            'vt_state', 'vt_last_analysis_date_utc', 'vt_malicious', 'vt_suspicious',
+            'vt_harmless', 'vt_undetected', 'primary_reasons',
+            'error', 'error_type', 'engine_version', 'experiment_id', 'config_fingerprint'
         ];
 
         const lines = [header.join(',')];
         finished.forEach(record => {
             const s = record.summary || {};
             const vt = s.virustotal || {};
+            const metadata = record.item.metadata || {};
             const row = [
-                record.item.row, record.item.url, s.status || '', s.risk_score ?? '', s.risk_label || '',
-                s.normalized_url || '', s.final_url || '', s.root_domain || '', s.redirect_count ?? '',
-                vt.malicious ?? '', vt.suspicious ?? '', vt.harmless ?? '', vt.undetected ?? '',
-                (s.primary_reasons || []).join(' | '), record.error || '', s.engine_version || ''
+                record.item.row,
+                record.item.url,
+                metadata.ground_truth || '',
+                metadata.label || '',
+                metadata.category || '',
+                metadata.source || '',
+                metadata.attack_type || '',
+                metadata.dataset_split || '',
+                JSON.stringify(metadata),
+                s.status || '',
+                s.risk_score ?? '',
+                s.risk_label || '',
+                s.processing_time_ms ?? '',
+                s.scan_timestamp_utc || '',
+                s.normalized_url || '',
+                s.final_url || '',
+                s.root_domain || '',
+                s.redirect_count ?? '',
+                vt.state || '',
+                vt.last_analysis_date_utc || '',
+                vt.malicious ?? '',
+                vt.suspicious ?? '',
+                vt.harmless ?? '',
+                vt.undetected ?? '',
+                (s.primary_reasons || []).join(' | '),
+                record.error || '',
+                record.errorType || '',
+                s.engine_version || '',
+                s.experiment_id || '',
+                s.config_fingerprint || ''
             ];
             lines.push(row.map(csvEscape).join(','));
         });

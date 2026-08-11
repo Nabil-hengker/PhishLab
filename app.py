@@ -1,14 +1,18 @@
 import base64
 import csv
+import hashlib
 import io
 import ipaddress
+import json
 import logging
 import os
+import platform
+import re
 import socket
+import time
 import urllib.parse
 import unicodedata
-import re
-from datetime import datetime
+from datetime import datetime, timezone
 
 import Levenshtein
 import requests
@@ -24,13 +28,14 @@ from flask_limiter.util import get_remote_address
 # ============================================================
 load_dotenv()
 
-APP_VERSION = "1.5.0-protected-domain-reference"
+APP_VERSION = "1.6.0-research-candidate"
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
 
 VT_API_KEY = os.getenv("VT_API_KEY")
 RATE_LIMIT_STORAGE_URI = os.getenv("RATE_LIMIT_STORAGE_URI", "memory://")
+EXPERIMENT_ID = os.getenv("EXPERIMENT_ID", "phishlab-final-candidate")
 
 limiter = Limiter(
     key_func=get_remote_address,
@@ -114,14 +119,75 @@ MAX_REDIRECTS = 8
 MAX_BATCH_FILE_BYTES = 1 * 1024 * 1024
 MAX_BATCH_URLS = int(os.getenv("MAX_BATCH_URLS", "2000"))
 BATCH_URL_HEADER_NAMES = {"url", "link", "target_url", "target", "website", "uri"}
+BATCH_METADATA_COLUMNS = {
+    "ground_truth", "label", "category", "source", "attack_type", "dataset_split"
+}
 BLOCKED_HOSTNAMES = {"localhost", "localhost.localdomain"}
 REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
+
+# Semua threshold/bobot eksperimen dikumpulkan di satu tempat agar dapat
+# dibekukan, didokumentasikan, dan direplikasi. Mengubah nilai di sini berarti
+# membuat konfigurasi eksperimen baru dan otomatis menghasilkan fingerprint baru.
+EXPERIMENT_CONFIG = {
+    "scoring": {
+        "critical_display_floor": 90,
+        "risk_label_medium": 30,
+        "risk_label_high": 55,
+        "risk_label_critical": 80,
+    },
+    "domain_structure": {
+        "invalid_root_impact": 60,
+    },
+    "visual": {
+        "levenshtein_weight": 0.45,
+        "jaro_winkler_weight": 0.55,
+        "critical_score": 96,
+        "critical_levenshtein_max": 1,
+        "critical_with_lev_score": 90,
+        "suspicious_score": 90,
+        "suspicious_levenshtein_max": 2,
+        "suspicious_with_lev_score": 84,
+        "critical_impact_plain": 85,
+        "critical_impact_punycode": 90,
+        "suspicious_impact": 60,
+        "punycode_low_similarity_impact": 10,
+    },
+    "subdomain_impersonation": {
+        "exact_domain_impact": 85,
+        "brand_token_impact": 55,
+    },
+    "domain_age": {
+        "young_domain_days": 30,
+        "young_domain_impact": 50,
+    },
+    "virustotal": {
+        "critical_malicious_min": 3,
+        "critical_combined_min": 5,
+        "malicious_warning_impact": 60,
+        "suspicious_min_for_elevated": 3,
+        "suspicious_elevated_impact": 45,
+        "single_suspicious_impact": 15,
+        "critical_impact": 100,
+    },
+    "redirect": {
+        "max_redirects": MAX_REDIRECTS,
+        "shortener_unresolved_impact": 20,
+    },
+    "batch": {
+        "max_urls": MAX_BATCH_URLS,
+        "max_file_bytes": MAX_BATCH_FILE_BYTES,
+    },
+}
+
+CONFIG_FINGERPRINT = hashlib.sha256(
+    json.dumps(EXPERIMENT_CONFIG, sort_keys=True, separators=(",", ":")).encode("utf-8")
+).hexdigest()[:16]
 
 TLD_EXTRACTOR = tldextract.TLDExtract(suffix_list_urls=())
 
 HTTP_SESSION = requests.Session()
 HTTP_SESSION.trust_env = False
-HTTP_SESSION.headers.update({"User-Agent": "PhishLab-Scanner/1.4-XAI"})
+HTTP_SESSION.headers.update({"User-Agent": f"PhishLab-Scanner/{APP_VERSION}"})
 
 
 # ============================================================
@@ -135,9 +201,10 @@ def make_signal(
     evidence,
     explanation,
     source="local",
+    details=None,
 ):
-    """Membentuk satu bukti yang mudah dijelaskan ke pengguna."""
-    return {
+    """Membentuk satu bukti yang mudah dijelaskan dan dapat diaudit."""
+    signal = {
         "code": code,
         "title": title,
         "level": level,
@@ -146,6 +213,9 @@ def make_signal(
         "explanation": explanation,
         "source": source,
     }
+    if details is not None:
+        signal["details"] = details
+    return signal
 
 
 def add_signal(signals, *args, **kwargs):
@@ -159,11 +229,12 @@ def clamp_score(value):
 
 
 def risk_label(score):
-    if score >= 80:
+    scoring_cfg = EXPERIMENT_CONFIG["scoring"]
+    if score >= scoring_cfg["risk_label_critical"]:
         return "KRITIS"
-    if score >= 55:
+    if score >= scoring_cfg["risk_label_high"]:
         return "TINGGI"
-    if score >= 30:
+    if score >= scoring_cfg["risk_label_medium"]:
         return "SEDANG"
     return "RENDAH"
 
@@ -230,7 +301,7 @@ def build_result(
     # Signal critical adalah hard rule. Agar tampilan skor tidak bertentangan
     # dengan status BAHAYA, skor minimum untuk hasil critical adalah 90.
     if any(signal.get("level") == "critical" for signal in signals):
-        score = max(score, 90)
+        score = max(score, EXPERIMENT_CONFIG["scoring"]["critical_display_floor"])
 
     score = clamp_score(score)
     domain_parts = extract_domain_parts(hostname) if hostname else {
@@ -240,6 +311,8 @@ def build_result(
         "status": status,
         "message": status_message(status),
         "engine_version": APP_VERSION,
+        "experiment_id": EXPERIMENT_ID,
+        "config_fingerprint": CONFIG_FINGERPRINT,
         "risk_score": score,
         "risk_label": risk_label(score),
         "metadata": {
@@ -255,6 +328,7 @@ def build_result(
         },
         "explainability": {
             "method": "rule-based explanation trace",
+            "experiment_config_fingerprint": CONFIG_FINGERPRINT,
             "score_note": (
                 "Risk score adalah skor heuristik untuk membantu interpretasi "
                 "aturan, bukan probabilitas bahwa URL pasti phishing."
@@ -277,7 +351,8 @@ def parse_batch_csv_bytes(raw_bytes):
     Format yang didukung:
     - Header bernama url/link/target_url/target/website/uri; atau
     - Tanpa header, URL diambil dari kolom pertama.
-    - Delimiter koma, titik koma, tab, atau pipe akan dideteksi otomatis.
+    - Delimiter koma, titik koma, tab, atau pipe dideteksi otomatis.
+    - Metadata penelitian seperti ground_truth/category/source dipertahankan.
     """
     if not raw_bytes:
         raise ValueError("File CSV kosong.")
@@ -292,7 +367,6 @@ def parse_batch_csv_bytes(raw_bytes):
     except UnicodeDecodeError as error:
         raise ValueError("CSV harus menggunakan encoding UTF-8.") from error
 
-    # Lindungi parser dari input dengan karakter NUL.
     if "\x00" in text:
         raise ValueError("CSV mengandung karakter yang tidak valid.")
 
@@ -315,14 +389,16 @@ def parse_batch_csv_bytes(raw_bytes):
     if not rows:
         raise ValueError("CSV tidak memiliki baris URL yang dapat diproses.")
 
-    first_row_lower = [cell.lower() for cell in rows[0]]
+    first_row_lower = [cell.lower().strip() for cell in rows[0]]
     url_column = 0
     start_index = 0
+    header = None
 
     for index, cell in enumerate(first_row_lower):
         if cell in BATCH_URL_HEADER_NAMES:
             url_column = index
             start_index = 1
+            header = first_row_lower
             break
 
     urls = []
@@ -332,7 +408,22 @@ def parse_batch_csv_bytes(raw_bytes):
         value = row[url_column].strip()
         if not value or value.startswith("#"):
             continue
-        urls.append({"row": row_number, "url": value})
+
+        metadata = {}
+        if header:
+            for column_index, column_name in enumerate(header):
+                if column_index == url_column or not column_name:
+                    continue
+                if column_index >= len(row):
+                    continue
+                cell_value = row[column_index].strip()
+                if not cell_value:
+                    continue
+                safe_name = re.sub(r"[^a-z0-9_]+", "_", column_name.lower()).strip("_")
+                if safe_name:
+                    metadata[safe_name] = cell_value[:1000]
+
+        urls.append({"row": row_number, "url": value, "metadata": metadata})
         if len(urls) > MAX_BATCH_URLS:
             raise ValueError(
                 f"Jumlah URL melebihi batas batch {MAX_BATCH_URLS}. "
@@ -352,17 +443,45 @@ def extract_virustotal_signal(result):
     for signal in result.get("explainability", {}).get("signals", []):
         if signal.get("code") != "VIRUSTOTAL_REPUTATION":
             continue
+
+        details = signal.get("details") or {}
+        stats = details.get("stats") or {}
+        if stats:
+            return {
+                "state": details.get("state"),
+                "last_analysis_date_utc": details.get("last_analysis_date_utc"),
+                "malicious": stats.get("malicious"),
+                "suspicious": stats.get("suspicious"),
+                "harmless": stats.get("harmless"),
+                "undetected": stats.get("undetected"),
+            }
+
         evidence = signal.get("evidence", "")
-        stats = {"malicious": None, "suspicious": None, "harmless": None, "undetected": None}
+        parsed = {
+            "state": details.get("state"),
+            "last_analysis_date_utc": details.get("last_analysis_date_utc"),
+            "malicious": None,
+            "suspicious": None,
+            "harmless": None,
+            "undetected": None,
+        }
         for part in evidence.split(","):
             key, sep, value = part.strip().partition("=")
-            if sep and key in stats:
+            if sep and key in parsed:
                 try:
-                    stats[key] = int(value)
+                    parsed[key] = int(value)
                 except ValueError:
                     pass
-        return stats
-    return {"malicious": None, "suspicious": None, "harmless": None, "undetected": None}
+        return parsed
+
+    return {
+        "state": None,
+        "last_analysis_date_utc": None,
+        "malicious": None,
+        "suspicious": None,
+        "harmless": None,
+        "undetected": None,
+    }
 
 
 def compact_batch_result(input_url, result):
@@ -386,6 +505,10 @@ def compact_batch_result(input_url, result):
         "redirect_count": metadata.get("redirect_count", 0),
         "primary_reasons": risky_signals[:4],
         "virustotal": vt,
+        "processing_time_ms": result.get("processing_time_ms"),
+        "scan_timestamp_utc": result.get("scan_timestamp_utc"),
+        "experiment_id": result.get("experiment_id", EXPERIMENT_ID),
+        "config_fingerprint": result.get("config_fingerprint", CONFIG_FINGERPRINT),
         "engine_version": result.get("engine_version", APP_VERSION),
     }
 
@@ -523,7 +646,11 @@ def visual_distance(candidate, reference):
     max_len = max(len(candidate_skeleton), len(reference_skeleton), 1)
     lev_similarity = max(0.0, 1.0 - (distance / max_len))
     jw_similarity = jaro_winkler_similarity(candidate_skeleton, reference_skeleton)
-    combined = (0.45 * lev_similarity) + (0.55 * jw_similarity)
+    visual_cfg = EXPERIMENT_CONFIG["visual"]
+    combined = (
+        visual_cfg["levenshtein_weight"] * lev_similarity
+        + visual_cfg["jaro_winkler_weight"] * jw_similarity
+    )
     return {
         "score": round(combined * 100, 2),
         "levenshtein_distance": distance,
@@ -572,7 +699,7 @@ def analyze_subdomain_impersonation(hostname):
                 "protected_domain": protected,
                 "brand": brand,
                 "severity": "critical",
-                "score_impact": 85,
+                "score_impact": EXPERIMENT_CONFIG["subdomain_impersonation"]["exact_domain_impact"],
                 "evidence": (
                     f"Subdomain '{subdomain}' memuat domain terlindungi '{protected}', "
                     f"tetapi root domain sebenarnya adalah '{root_domain}'."
@@ -586,7 +713,7 @@ def analyze_subdomain_impersonation(hostname):
                 "protected_domain": protected,
                 "brand": brand,
                 "severity": "warning",
-                "score_impact": 55,
+                "score_impact": EXPERIMENT_CONFIG["subdomain_impersonation"]["brand_token_impact"],
                 "evidence": (
                     f"Subdomain '{subdomain}' mengandung merek '{brand}', "
                     f"sementara root domain sebenarnya adalah '{root_domain}'."
@@ -811,19 +938,26 @@ def check_virustotal(url):
         response = requests.get(api_url, headers=headers, timeout=10)
 
         if response.status_code == 200:
-            stats = (
+            attributes = (
                 response.json()
                 .get("data", {})
                 .get("attributes", {})
-                .get("last_analysis_stats", {})
             )
+            stats = attributes.get("last_analysis_stats", {})
             malicious_count = int(stats.get("malicious", 0) or 0)
             suspicious_count = int(stats.get("suspicious", 0) or 0)
+            last_analysis_date = attributes.get("last_analysis_date")
+            last_analysis_date_utc = None
+            if isinstance(last_analysis_date, (int, float)):
+                last_analysis_date_utc = datetime.fromtimestamp(
+                    last_analysis_date, tz=timezone.utc
+                ).isoformat().replace("+00:00", "Z")
             return {
                 "available": True,
                 "malicious": malicious_count > 0,
                 "suspicious": suspicious_count > 0,
                 "state": "REPORT_FOUND",
+                "last_analysis_date_utc": last_analysis_date_utc,
                 "stats": {
                     "malicious": malicious_count,
                     "suspicious": suspicious_count,
@@ -881,12 +1015,16 @@ def evaluate_virustotal_stats(stats):
     suspicious = max(0, int(stats.get("suspicious", 0) or 0))
     detections = malicious + suspicious
 
+    vt_cfg = EXPERIMENT_CONFIG["virustotal"]
+
     # Critical: beberapa vendor malicious, atau kombinasi deteksi yang kuat.
-    if malicious >= 3 or (malicious >= 1 and detections >= 5):
+    if malicious >= vt_cfg["critical_malicious_min"] or (
+        malicious >= 1 and detections >= vt_cfg["critical_combined_min"]
+    ):
         return {
             "tier": "critical",
             "level": "critical",
-            "score_impact": 100,
+            "score_impact": vt_cfg["critical_impact"],
             "minimum_status": "BAHAYA",
             "explanation": (
                 "Terdapat dukungan deteksi yang kuat dari beberapa engine VirusTotal. "
@@ -899,7 +1037,7 @@ def evaluate_virustotal_stats(stats):
         return {
             "tier": "elevated",
             "level": "warning",
-            "score_impact": 60,
+            "score_impact": vt_cfg["malicious_warning_impact"],
             "minimum_status": "MENCURIGAKAN",
             "explanation": (
                 "Ada 1–2 engine yang memberi label malicious. Ini merupakan sinyal penting, "
@@ -909,11 +1047,11 @@ def evaluate_virustotal_stats(stats):
         }
 
     # Elevated suspicious-only: beberapa vendor suspicious, tanpa malicious.
-    if suspicious >= 3:
+    if suspicious >= vt_cfg["suspicious_min_for_elevated"]:
         return {
             "tier": "elevated",
             "level": "warning",
-            "score_impact": 45,
+            "score_impact": vt_cfg["suspicious_elevated_impact"],
             "minimum_status": "MENCURIGAKAN",
             "explanation": (
                 "Beberapa engine memberi label suspicious meskipun belum ada label malicious. "
@@ -926,7 +1064,7 @@ def evaluate_virustotal_stats(stats):
         return {
             "tier": "caution",
             "level": "warning",
-            "score_impact": 15,
+            "score_impact": vt_cfg["single_suspicious_impact"],
             "minimum_status": "PERINGATAN",
             "explanation": (
                 "Hanya 1–2 engine memberi label suspicious dan tidak ada engine yang memberi "
@@ -954,12 +1092,18 @@ def get_domain_age(domain):
         creation_date = result.creation_date
 
         if isinstance(creation_date, list):
-            creation_date = creation_date[0] if creation_date else None
+            valid_dates = [item for item in creation_date if isinstance(item, datetime)]
+            creation_date = min(valid_dates) if valid_dates else None
 
-        if not creation_date:
+        if not isinstance(creation_date, datetime):
             return None
 
-        now = datetime.now(tz=creation_date.tzinfo) if creation_date.tzinfo else datetime.now()
+        if creation_date.tzinfo is None:
+            creation_date = creation_date.replace(tzinfo=timezone.utc)
+        else:
+            creation_date = creation_date.astimezone(timezone.utc)
+
+        now = datetime.now(timezone.utc)
         return max(0, (now - creation_date).days)
     except Exception as error:
         logging.info("WHOIS unavailable for %s: %s", domain, error)
@@ -1130,14 +1274,14 @@ def analyze_url(url):
             )
             decision_path.append(f"Shortener resolved: {initial_hostname} -> {hostname}.")
         else:
-            score += 20
+            score += EXPERIMENT_CONFIG["redirect"]["shortener_unresolved_impact"]
             local_minimum_status = "PERINGATAN"
             add_signal(
                 signals,
                 "SHORTENER_UNRESOLVED",
                 "Shortener tidak menghasilkan tujuan akhir",
                 "warning",
-                20,
+                EXPERIMENT_CONFIG["redirect"]["shortener_unresolved_impact"],
                 f"Layanan shortener '{initial_hostname}' tidak menghasilkan redirect yang dapat diverifikasi.",
                 "URL shortener yang tidak dapat di-resolve tidak dianggap aman; verifikasi manual diperlukan.",
             )
@@ -1161,14 +1305,15 @@ def analyze_url(url):
         )
         decision_path.append(f"Root domain final ditentukan secara akurat: {root_domain}.")
     else:
-        score += 60
+        structure_impact = EXPERIMENT_CONFIG["domain_structure"]["invalid_root_impact"]
+        score += structure_impact
         local_minimum_status = "MENCURIGAKAN"
         add_signal(
             signals,
             "DOMAIN_STRUCTURE",
             "Struktur domain",
             "warning",
-            60,
+            structure_impact,
             f"Root domain tidak dapat ditentukan dari hostname '{hostname}'.",
             "Public suffix/domain registrable tidak dapat diverifikasi secara normal.",
         )
@@ -1217,6 +1362,7 @@ def analyze_url(url):
     # 4) Punycode + Visual Distance Score.
     #    Bandingkan registrable label dengan protected brands.
     # --------------------------------------------------------
+    visual_cfg = EXPERIMENT_CONFIG["visual"]
     visual_match = closest_visual_brand(hostname)
     if visual_match:
         metrics = visual_match["metrics"]
@@ -1248,16 +1394,28 @@ def analyze_url(url):
         else:
             # Threshold kuat: punycode/confusable/typo sangat dekat terhadap brand.
             critical_visual = (
-                visual_score >= 96
-                or (lev_distance is not None and lev_distance <= 1 and visual_score >= 90)
+                visual_score >= visual_cfg["critical_score"]
+                or (
+                    lev_distance is not None
+                    and lev_distance <= visual_cfg["critical_levenshtein_max"]
+                    and visual_score >= visual_cfg["critical_with_lev_score"]
+                )
             )
             suspicious_visual = (
-                visual_score >= 90
-                or (lev_distance is not None and lev_distance <= 2 and visual_score >= 84)
+                visual_score >= visual_cfg["suspicious_score"]
+                or (
+                    lev_distance is not None
+                    and lev_distance <= visual_cfg["suspicious_levenshtein_max"]
+                    and visual_score >= visual_cfg["suspicious_with_lev_score"]
+                )
             )
 
             if critical_visual:
-                impact = 90 if is_punycode else 85
+                impact = (
+                    visual_cfg["critical_impact_punycode"]
+                    if is_punycode
+                    else visual_cfg["critical_impact_plain"]
+                )
                 score += impact
                 local_minimum_status = "BAHAYA"
                 add_signal(
@@ -1276,7 +1434,7 @@ def analyze_url(url):
                     f"Visual Distance sangat tinggi terhadap {closest_domain}; minimum status = BAHAYA."
                 )
             elif suspicious_visual:
-                score += 60
+                score += visual_cfg["suspicious_impact"]
                 if local_minimum_status != "BAHAYA":
                     local_minimum_status = "MENCURIGAKAN"
                 add_signal(
@@ -1284,7 +1442,7 @@ def analyze_url(url):
                     "VISUAL_DISTANCE_SCORE",
                     "Visual Distance Score",
                     "warning",
-                    60,
+                    visual_cfg["suspicious_impact"],
                     evidence,
                     (
                         "Domain cukup mirip dengan domain terlindungi sehingga ditandai untuk verifikasi tambahan, "
@@ -1300,7 +1458,7 @@ def analyze_url(url):
                     "VISUAL_DISTANCE_SCORE",
                     "Visual Distance Score",
                     "info" if is_punycode else "pass",
-                    10 if is_punycode else 0,
+                    visual_cfg["punycode_low_similarity_impact"] if is_punycode else 0,
                     evidence,
                     (
                         "Punycode ada tetapi tidak cukup mirip dengan domain terlindungi."
@@ -1309,7 +1467,7 @@ def analyze_url(url):
                     ),
                 )
                 if is_punycode:
-                    score += 10
+                    score += visual_cfg["punycode_low_similarity_impact"]
                 decision_path.append("Visual Distance berada di bawah ambang phishing.")
 
     if is_punycode:
@@ -1353,6 +1511,12 @@ def analyze_url(url):
             evidence,
             vt_assessment["explanation"],
             source="VirusTotal",
+            details={
+                "state": vt_result.get("state"),
+                "stats": stats,
+                "last_analysis_date_utc": vt_result.get("last_analysis_date_utc"),
+                "tier": vt_assessment.get("tier"),
+            },
         )
         decision_path.append(
             f"VirusTotal menilai URL final dengan tier '{vt_assessment['tier']}'."
@@ -1367,6 +1531,7 @@ def analyze_url(url):
             "Belum ada laporan URL final yang dapat digunakan.",
             "Ketiadaan laporan bukan bukti bahwa URL aman atau berbahaya.",
             source="VirusTotal",
+            details={"state": vt_result.get("state"), "stats": {}},
         )
         decision_path.append("VirusTotal: laporan URL final belum tersedia.")
     else:
@@ -1379,6 +1544,7 @@ def analyze_url(url):
             f"Pemeriksaan tidak tersedia ({vt_result['state']}).",
             "PhishLab tidak menambah skor hanya karena layanan reputasi tidak tersedia.",
             source="VirusTotal",
+            details={"state": vt_result.get("state"), "stats": {}},
         )
         decision_path.append("VirusTotal tidak tersedia; keputusan tidak didasarkan pada kegagalan API.")
 
@@ -1427,9 +1593,10 @@ def analyze_url(url):
     # 7) WHOIS umur root domain (jika tersedia).
     # --------------------------------------------------------
     age = get_domain_age(root_domain) if root_domain else None
-    young_domain = age is not None and age <= 30
+    age_cfg = EXPERIMENT_CONFIG["domain_age"]
+    young_domain = age is not None and age <= age_cfg["young_domain_days"]
     if young_domain:
-        score += 50
+        score += age_cfg["young_domain_impact"]
         if local_minimum_status not in {"BAHAYA", "MENCURIGAKAN"}:
             local_minimum_status = "MENCURIGAKAN"
         add_signal(
@@ -1437,12 +1604,17 @@ def analyze_url(url):
             "DOMAIN_AGE",
             "Umur domain",
             "warning",
-            50,
+            age_cfg["young_domain_impact"],
             f"WHOIS memperkirakan umur root domain sekitar {age} hari.",
-            "Domain berumur 30 hari atau kurang menjadi indikator risiko tambahan.",
+            (
+                f"Domain berumur {age_cfg['young_domain_days']} hari atau kurang "
+                "menjadi indikator risiko tambahan."
+            ),
             source="WHOIS",
         )
-        decision_path.append(f"WHOIS: domain berumur {age} hari (<=30).")
+        decision_path.append(
+            f"WHOIS: domain berumur {age} hari (<= {age_cfg['young_domain_days']})."
+        )
     elif age is not None:
         add_signal(
             signals,
@@ -1520,20 +1692,69 @@ def home():
 @app.get("/health")
 @limiter.exempt
 def health_check():
-    return jsonify({"status": "healthy", "service": "phishlab", "version": APP_VERSION}), 200
+    return jsonify({
+        "status": "healthy",
+        "service": "phishlab",
+        "version": APP_VERSION,
+        "experiment_id": EXPERIMENT_ID,
+        "config_fingerprint": CONFIG_FINGERPRINT,
+    }), 200
+
+
+@app.get("/api/config")
+@limiter.exempt
+def experiment_config():
+    """Konfigurasi publik yang harus disimpan bersama hasil eksperimen."""
+    return jsonify({
+        "engine_version": APP_VERSION,
+        "experiment_id": EXPERIMENT_ID,
+        "config_fingerprint": CONFIG_FINGERPRINT,
+        "experiment_config": EXPERIMENT_CONFIG,
+        "protected_domains": sorted(PROTECTED_DOMAINS),
+        "shortener_domains": sorted(SHORTENER_DOMAINS),
+        "runtime": {
+            "python": platform.python_version(),
+        },
+    }), 200
+
+
+def classify_scan_error(error):
+    """Klasifikasi error untuk analisis success-rate penelitian."""
+    message = str(error).lower()
+    if "hostname tidak dapat ditemukan" in message or "tidak memiliki alamat ip" in message:
+        return "DNS_UNRESOLVED"
+    if "internal atau nonpublik" in message or "alamat lokal" in message:
+        return "SSRF_BLOCKED"
+    if "redirect loop" in message or "terlalu banyak redirect" in message:
+        return "REDIRECT_ERROR"
+    if "url" in message or "hostname" in message or "port" in message or "scheme" in message:
+        return "INVALID_URL"
+    return "SCAN_ERROR"
 
 
 def run_url_scan(raw_url):
-    """Shared scan path untuk single scan dan batch scan."""
+    """Shared scan path untuk single scan dan batch scan + metadata eksperimen."""
+    started = time.perf_counter()
+    scan_timestamp_utc = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
     normalized_url = normalize_url(raw_url)
     result = analyze_url(normalized_url)
 
+    elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+    result["processing_time_ms"] = elapsed_ms
+    result["scan_timestamp_utc"] = scan_timestamp_utc
+    result["experiment_id"] = EXPERIMENT_ID
+    result["config_fingerprint"] = CONFIG_FINGERPRINT
+
     hostname = urllib.parse.urlsplit(normalized_url).hostname or "unknown"
     logging.info(
-        "Audit domain=%s status=%s risk_score=%s",
+        "Audit experiment=%s config=%s domain=%s status=%s risk_score=%s processing_ms=%s",
+        EXPERIMENT_ID,
+        CONFIG_FINGERPRINT,
         hostname,
         result["status"],
         result["risk_score"],
+        elapsed_ms,
     )
     return result
 
@@ -1546,10 +1767,16 @@ def check_link():
     try:
         result = run_url_scan(data.get("url", ""))
     except ValueError as error:
-        return jsonify({"error": str(error)}), 400
+        return jsonify({
+            "error": str(error),
+            "error_type": classify_scan_error(error),
+        }), 400
     except Exception:
         logging.exception("Kesalahan saat memeriksa URL")
-        return jsonify({"error": "Terjadi kesalahan internal pada server."}), 500
+        return jsonify({
+            "error": "Terjadi kesalahan internal pada server.",
+            "error_type": "INTERNAL_ERROR",
+        }), 500
 
     return jsonify(result), 200
 
@@ -1579,6 +1806,8 @@ def batch_parse_csv():
         "max_urls": MAX_BATCH_URLS,
         "items": urls,
         "engine_version": APP_VERSION,
+        "experiment_id": EXPERIMENT_ID,
+        "config_fingerprint": CONFIG_FINGERPRINT,
     }), 200
 
 
@@ -1597,13 +1826,21 @@ def batch_check_url():
     except ValueError as error:
         return jsonify({
             "error": str(error),
+            "error_type": classify_scan_error(error),
             "input_url": raw_url,
+            "engine_version": APP_VERSION,
+            "experiment_id": EXPERIMENT_ID,
+            "config_fingerprint": CONFIG_FINGERPRINT,
         }), 400
     except Exception:
         logging.exception("Kesalahan saat batch scan URL")
         return jsonify({
             "error": "Terjadi kesalahan internal pada server.",
+            "error_type": "INTERNAL_ERROR",
             "input_url": raw_url,
+            "engine_version": APP_VERSION,
+            "experiment_id": EXPERIMENT_ID,
+            "config_fingerprint": CONFIG_FINGERPRINT,
         }), 500
 
     return jsonify({
