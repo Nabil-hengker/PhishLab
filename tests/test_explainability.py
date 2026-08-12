@@ -168,13 +168,15 @@ class ExplainabilityTest(unittest.TestCase):
             result = app.analyze_url("https://xn--80ak6aa92e.com")
 
         self.assertEqual(result["status"], "BAHAYA")
-        visual = next(
+        homograph = next(
             signal
             for signal in result["explainability"]["signals"]
-            if signal["code"] == "VISUAL_DISTANCE_SCORE"
+            if signal["code"] == "HOMOGRAPH_CONFUSABLE"
         )
-        self.assertEqual(visual["level"], "critical")
-        self.assertIn("Jaro-Winkler", visual["evidence"])
+        self.assertEqual(homograph["level"], "critical")
+        self.assertEqual(result["homograph"]["homograph_score"], 100)
+        self.assertEqual(result["homograph"]["homograph_type"], "PUNYCODE_HOMOGRAPH")
+        self.assertTrue(homograph["details"]["character_evidence"])
         self.assertTrue(
             any(signal["code"] == "PUNYCODE_DECODE" for signal in result["explainability"]["signals"])
         )
@@ -230,7 +232,7 @@ class ExplainabilityTest(unittest.TestCase):
             for signal in result["explainability"]["signals"]
         ))
         self.assertTrue(any(
-            signal["code"] == "VISUAL_DISTANCE_SCORE" and signal["level"] == "critical"
+            signal["code"] == "HOMOGRAPH_CONFUSABLE" and signal["level"] == "critical"
             for signal in result["explainability"]["signals"]
         ))
 

@@ -1,98 +1,81 @@
-# PhishLab v1.6.0 — Final Experiment Protocol
+# Experiment Protocol — Homograph Phishing
 
-## 1. Tujuan
-Dokumen ini adalah protokol baku untuk menjalankan eksperimen final PhishLab. Setelah dataset final digunakan, jangan mengubah threshold/bobot berdasarkan hasil test tersebut. Jika konfigurasi berubah, anggap sebagai eksperimen/versi baru.
+## 1. Bekukan versi
 
-## 2. Identitas eksperimen
-Sebelum scan, simpan output:
+Sebelum eksperimen final:
 
-```bash
-curl http://127.0.0.1:8000/health
-curl http://127.0.0.1:8000/api/config > experiment_config.json
-```
+1. freeze source code;
+2. simpan `engine_version`;
+3. simpan `/api/config`;
+4. simpan `config_fingerprint`;
+5. simpan Unicode Security version/fingerprint;
+6. simpan dependency snapshot;
+7. simpan hash dataset.
 
-Catat:
-- `engine_version`
-- `experiment_id`
-- `config_fingerprint`
-- tanggal dan waktu eksperimen
-- mesin/OS yang digunakan
-- jenis/quota VirusTotal key yang digunakan
+Gunakan `scripts/snapshot_experiment.py`.
 
-`config_fingerprint` berubah otomatis bila threshold/bobot pada `EXPERIMENT_CONFIG` berubah.
+## 2. Dataset
 
-## 3. Dataset final
-Gunakan dataset yang belum pernah dipakai untuk tuning algoritma. Rekomendasi minimal 1.000 URL (500 benign + 500 phishing) jika sumber data memungkinkan.
+Pisahkan minimal menjadi development dan final test. Hindari varian brand yang sama tersebar di kedua split.
 
-Format disarankan:
+Ground truth tidak boleh dibentuk hanya dari VirusTotal jika VirusTotal digunakan oleh PhishLab sebagai feature.
 
-```csv
-id,url,ground_truth,category,source,attack_type,dataset_split
-1,https://example.com,benign,legitimate,source-name,legitimate,test
-2,https://...,phishing,phishing,source-name,credential_phishing,test
-```
+Dataset harus memiliki benign IDN dan brand-like benign samples untuk mengukur false positive.
 
-Jangan mengedit `ground_truth` berdasarkan prediksi PhishLab.
+## 3. Tuning
 
-## 4. Mapping evaluasi biner
-Mapping default pada `evaluate_results.py`:
-- `AMAN` -> benign
-- `PERINGATAN` -> benign
-- `MENCURIGAKAN` -> phishing
-- `BAHAYA` -> phishing
-- Error/unresolved -> tidak dimasukkan ke confusion matrix, tetapi dihitung pada Scan Success Rate.
+Threshold/bobot hanya boleh ditentukan menggunakan development set atau justifikasi literatur yang sudah ditetapkan sebelumnya. Setelah final test dibuka, jangan mengubah threshold untuk memperbaiki hasil.
 
-Mapping ini harus ditetapkan sebelum melihat hasil final.
+## 4. Eksekusi
 
-## 5. Pelaksanaan
-1. Jalankan versi final.
-2. Verifikasi `/health` menunjukkan `1.6.0-research-candidate` dan fingerprint yang diharapkan.
-3. Simpan `/api/config`.
-4. Upload CSV pada Batch Scanning.
-5. Jangan menghentikan scan kecuali terjadi gangguan teknis yang didokumentasikan.
-6. Export CSV hasil.
-7. Simpan file hasil mentah tanpa perubahan.
+Untuk URL aktif berisiko:
 
-## 6. Evaluasi
+- gunakan host/VM/container penelitian khusus;
+- jangan gunakan akun personal;
+- hindari interaksi manual dengan landing page;
+- catat waktu eksperimen karena reputasi/WHOIS dapat berubah;
+- patuhi persetujuan etik/institusi dan aturan sumber dataset.
 
-```bash
-python evaluate_results.py phishlab_batch_results_....csv --output-prefix final_experiment
-```
+## 5. Metrik wajib
 
-Output:
-- `final_experiment_summary.json`
-- `final_experiment_rows.csv`
-
-Metrik:
-- TP, TN, FP, FN
+- TP/TN/FP/FN
 - Accuracy
 - Precision
 - Recall/Sensitivity
 - Specificity
-- F1-score
-- False Positive Rate
-- False Negative Rate
+- F1
+- FPR
+- FNR
 - Scan Success Rate
-- Mean/median/min/max processing time
+- Evidence Coverage
+- Detection rate / metrics per attack type
+- Processing time
 
-## 7. Analisis kesalahan
-Analisis setidaknya:
-- False Positive
-- False Negative
-- DNS_UNRESOLVED
-- SSRF_BLOCKED
-- REDIRECT_ERROR
-- VirusTotal unavailable/rate-limited
+Laporkan juga `complete_evidence_metrics` sebagai sensitivity analysis.
 
-Jangan mengubah rule setelah melihat FP/FN final. Perubahan sesudah final test harus menjadi eksperimen versi baru.
+## 6. Error analysis
 
-## 8. Catatan reproducibility
-VirusTotal, DNS, redirect, dan WHOIS adalah sumber eksternal yang dapat berubah dari waktu ke waktu. Karena itu PhishLab v1.6.0 menyimpan:
-- waktu scan UTC
-- waktu analisis terakhir VirusTotal (jika tersedia)
-- processing time
-- engine version
-- experiment id
-- configuration fingerprint
+Review manual seluruh FP dan FN atau sampel yang representatif jika dataset sangat besar. Kelompokkan penyebab seperti:
 
-Simpan artefak tersebut bersama artikel/data penelitian.
+- legitimate IDN;
+- alternate TLD;
+- protected-brand coverage;
+- confusable mapping;
+- threshold visual;
+- unavailable external evidence;
+- redirect resolution;
+- domain age/reputation mismatch.
+
+## 7. Reproducibility artifacts
+
+Simpan:
+
+```text
+results/<experiment_id>/
+├── config_snapshot.json
+├── dependency_snapshot.txt
+├── dataset_sha256.txt
+├── raw_batch_results.csv
+├── evaluation_summary.json
+└── evaluation_rows.csv
+```

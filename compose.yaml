@@ -5,18 +5,15 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-
-    image: phishlab:1.0.0
+    image: phishlab:2.1.0-homograph-core
     container_name: phishlab
-
     restart: unless-stopped
-
     env_file:
       - .env
-
     environment:
       PORT: "8000"
       RATE_LIMIT_STORAGE_URI: "memory://"
-
+      EXPERIMENT_ID: "phishlab-homograph-exp-001"
+    # Local research default. Change intentionally only for a controlled deployment.
     ports:
-      - "0.0.0.0:8000:8000"
+      - "127.0.0.1:8000:8000"

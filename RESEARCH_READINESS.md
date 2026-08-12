@@ -1,30 +1,48 @@
-# Perbaikan Research Readiness v1.6.0
+# Research Readiness — PhishLab 2.1
 
-Perubahan dari v1.5.0:
+## Status
 
-1. `SAFE_DOMAINS` tetap telah direfaktor menjadi `PROTECTED_DOMAINS`; domain tidak dikenal tetap netral.
-2. Semua threshold utama dipusatkan pada `EXPERIMENT_CONFIG`.
-3. Ditambahkan `config_fingerprint` SHA-256 pendek untuk mendeteksi perubahan konfigurasi.
-4. Ditambahkan `EXPERIMENT_ID` dari `.env`.
-5. Ditambahkan endpoint `/api/config` untuk snapshot eksperimen.
-6. Ditambahkan `processing_time_ms` dan `scan_timestamp_utc` pada setiap scan.
-7. VirusTotal menyimpan state dan `last_analysis_date_utc` bila tersedia.
-8. Batch parser mempertahankan metadata penelitian seperti `ground_truth`, `category`, `source`, `attack_type`, dan kolom CSV lainnya.
-9. Export batch menyimpan metadata dataset, error type, timing, version, experiment id, dan config fingerprint.
-10. Error scan diklasifikasikan (DNS_UNRESOLVED, SSRF_BLOCKED, REDIRECT_ERROR, INVALID_URL, INTERNAL_ERROR).
-11. `visual_skeleton()` diperbaiki dari normalisasi Unicode yang sebelumnya tertulis dua kali.
-12. User-Agent scanner disinkronkan dengan versi engine.
-13. WHOIS multi-date dinormalisasi dengan memilih tanggal pembuatan paling awal dan UTC.
-14. Docker research mode menggunakan 1 worker + 4 threads karena limiter `memory://` tidak dibagi antar-worker.
-15. Ditambahkan `evaluate_results.py` untuk confusion matrix dan metrik penelitian.
-16. Ditambahkan template dataset penelitian dan protokol eksperimen final.
+**Research candidate untuk eksperimen homograph.** Belum boleh disebut validated detector sampai final dataset dan eksperimen selesai.
 
-## Yang sengaja tidak diubah
-Threshold deteksi inti yang telah ditetapkan pada v1.5 tetap secara semantik sama; nilai hanya dipindahkan ke konfigurasi terpusat. Ini menghindari tuning baru hanya karena melihat dataset development lama.
+## Sudah tersedia
 
-## Keterbatasan yang tetap harus dilaporkan
-- VirusTotal/WHOIS/DNS/redirect bersifat dinamis.
-- DNS validation dan request HTTP tetap memiliki potensi TOCTOU/DNS rebinding pada level network resolver; prototipe telah memblokir IP nonpublik pada setiap redirect, tetapi pinning DNS/TLS penuh belum diterapkan.
-- `VISUAL_CONFUSABLES` bukan implementasi penuh Unicode confusables standard.
-- `PROTECTED_DOMAINS` adalah reference set brand, bukan daftar universal semua merek.
-- WHOIS dapat tidak tersedia untuk sebagian TLD/domain.
+- UTS #39 internalSkeleton berbasis Unicode Security 17.0.0;
+- IDNA2008 + UTS #46 non-transitional processing;
+- Unicode Script + Script_Extensions analysis;
+- UTS #39 resolved script set;
+- mixed/whole/single-script confusable classification;
+- Punycode decoding;
+- character-level evidence;
+- protected brand dataset eksternal CSV;
+- TLD mismatch rule non-critical;
+- evidence completeness state;
+- VirusTotal/WHOIS/redirect signals;
+- dedicated zero-network Homograph-Core endpoint;
+- controlled `.test` homograph dataset generator;
+- batch scanner + export;
+- evaluator + per attack type metrics;
+- regression tests;
+- SSRF controls;
+- config/data fingerprinting;
+- Docker research configuration.
+
+## Masih harus dilakukan oleh peneliti
+
+- menyusun dataset final yang independen;
+- menentukan sampling dan sumber data;
+- menjalankan development tuning;
+- membekukan final test set;
+- menjalankan baseline/ablation;
+- melakukan FP/FN error analysis;
+- menulis pertimbangan etik;
+- menentukan lisensi kode sebelum repository publik.
+
+## Batas teknis yang harus ditulis di artikel
+
+- UTS #39 `internalSkeleton`, bukan full bidiSkeleton;
+- resolved-script analysis memakai Unicode `Script_Extensions` melalui dependency `regex` yang dipin; perubahan dependency/Unicode version harus diperlakukan sebagai versi eksperimen baru;
+- protected brand coverage terbatas pada dataset referensi yang diberikan;
+- WHOIS dan VirusTotal dapat unavailable/rate-limited;
+- DNS/SSRF mitigation belum setara production-grade DNS pinning;
+- skor rule-based bukan probabilitas;
+- external reputation berubah dari waktu ke waktu.

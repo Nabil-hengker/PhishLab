@@ -1,0 +1,2 @@
+id,url,ground_truth,brand,category,attack_type,unicode_scripts,punycode,source,dataset_split,notes
+001,https://example.test,benign,,control,legitimate,Latin,false,replace-with-approved-source,development,Template only

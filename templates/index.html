@@ -542,6 +542,43 @@
         return section;
     }
 
+    function renderResearchSummary(data) {
+        const section = element('section', 'section');
+        section.appendChild(element('h2', '', '> Homograph Research Summary'));
+        const grid = element('div', 'metadata-grid');
+        const h = data.homograph || {};
+        const c = data.evidence_coverage || {};
+        const entries = [
+            ['Analysis State', data.analysis_state || '-'],
+            ['Homograph Detected', h.detected ? 'YES' : 'NO'],
+            ['Homograph Score', `${h.homograph_score ?? 0} / 100`],
+            ['Homograph Type', h.homograph_type || '-'],
+            ['Matched Brand', h.matched_brand || '-'],
+            ['Unicode Scripts', (h.scripts || []).join(' + ') || '-'],
+            ['VT Coverage', c.virustotal ? 'AVAILABLE' : 'UNAVAILABLE'],
+            ['WHOIS Coverage', c.whois ? 'AVAILABLE' : 'UNAVAILABLE'],
+            ['Redirect Coverage', c.redirect ? 'AVAILABLE' : 'UNAVAILABLE'],
+        ];
+        entries.forEach(([key, value]) => {
+            const item = element('div', 'meta-item');
+            item.appendChild(element('span', 'meta-key', key));
+            item.appendChild(element('span', 'meta-value', value));
+            grid.appendChild(item);
+        });
+        section.appendChild(grid);
+
+        if (Array.isArray(h.character_evidence) && h.character_evidence.length) {
+            const details = element('details');
+            details.appendChild(element('summary', '', `Character evidence (${h.character_evidence.length})`));
+            h.character_evidence.forEach(item => {
+                const line = `${item.position}: ${item.character} (${item.codepoint}, ${item.script}) → ${item.prototype}`;
+                details.appendChild(element('div', 'redirect-item', line));
+            });
+            section.appendChild(details);
+        }
+        return section;
+    }
+
     function renderSignals(signals) {
         const section = element('section', 'section');
         section.appendChild(element('h2', '', '> Why this result?'));
@@ -632,6 +669,7 @@
 
         resultBox.appendChild(head);
         resultBox.appendChild(renderMetadata(data.metadata || {}));
+        resultBox.appendChild(renderResearchSummary(data));
         resultBox.appendChild(renderSignals(data.explainability?.signals || []));
         resultBox.appendChild(renderTrace(data.explainability?.decision_path || []));
         resultBox.appendChild(renderRedirects(data.explainability?.redirect_chain || []));
@@ -934,7 +972,9 @@
     }
 
     function csvEscape(value) {
-        const text = value === null || value === undefined ? '' : String(value);
+        let text = value === null || value === undefined ? '' : String(value);
+        // Spreadsheet formula-injection hardening for exported research CSV.
+        if (/^[=+\-@]/.test(text)) text = `'${text}`;
         if (/[",\n\r]/.test(text)) return `"${text.replaceAll('"', '""')}"`;
         return text;
     }
@@ -946,8 +986,9 @@
         const header = [
             'row', 'input_url',
             'ground_truth', 'label', 'category', 'source', 'attack_type', 'dataset_split', 'dataset_metadata_json',
-            'status', 'risk_score', 'risk_label', 'processing_time_ms', 'scan_timestamp_utc',
+            'status', 'risk_score', 'risk_label', 'analysis_state', 'homograph_detected', 'homograph_score', 'homograph_type', 'matched_brand', 'processing_time_ms', 'scan_timestamp_utc',
             'normalized_url', 'final_url', 'root_domain', 'redirect_count',
+            'coverage_unicode_local', 'coverage_domain_structure', 'coverage_redirect', 'coverage_virustotal', 'coverage_whois',
             'vt_state', 'vt_last_analysis_date_utc', 'vt_malicious', 'vt_suspicious',
             'vt_harmless', 'vt_undetected', 'primary_reasons',
             'error', 'error_type', 'engine_version', 'experiment_id', 'config_fingerprint'
@@ -971,12 +1012,22 @@
                 s.status || '',
                 s.risk_score ?? '',
                 s.risk_label || '',
+                s.analysis_state || '',
+                s.homograph_detected ? 'true' : 'false',
+                s.homograph_score ?? '',
+                s.homograph_type || '',
+                s.matched_brand || '',
                 s.processing_time_ms ?? '',
                 s.scan_timestamp_utc || '',
                 s.normalized_url || '',
                 s.final_url || '',
                 s.root_domain || '',
                 s.redirect_count ?? '',
+                s.evidence_coverage?.unicode_local ? 'true' : 'false',
+                s.evidence_coverage?.domain_structure ? 'true' : 'false',
+                s.evidence_coverage?.redirect ? 'true' : 'false',
+                s.evidence_coverage?.virustotal ? 'true' : 'false',
+                s.evidence_coverage?.whois ? 'true' : 'false',
                 vt.state || '',
                 vt.last_analysis_date_utc || '',
                 vt.malicious ?? '',

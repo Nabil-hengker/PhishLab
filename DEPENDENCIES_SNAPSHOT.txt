@@ -1,5 +1,5 @@
-PhishLab v1.6.0 research candidate dependency snapshot
-Python target in Docker: 3.11 (python:3.11-slim)
+PhishLab 2.1.0-homograph-core dependency target
+Python target in Docker: 3.11.x (python:3.11-slim)
 
 Flask==3.1.3
 requests==2.34.2
@@ -9,5 +9,12 @@ tldextract==5.3.1
 python-dotenv==1.2.2
 gunicorn==26.0.0
 Flask-Limiter==4.1.1
+idna==3.17
+regex==2026.5.9
 
-Verified against the dependency versions present in the user's original PhishLab venv.
+Research-specific additions:
+- idna: IDNA2008 + UTS #46 non-transitional processing
+- regex: Unicode 17 Script_Extensions property used by resolved-script analysis
+
+For a final experiment, generate an environment-specific snapshot using:
+python scripts/snapshot_experiment.py --dataset <dataset.csv>

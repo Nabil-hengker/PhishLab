@@ -8,6 +8,7 @@ import logging
 import os
 import platform
 import re
+from pathlib import Path
 import socket
 import time
 import urllib.parse
@@ -23,19 +24,22 @@ from flask import Flask, jsonify, render_template, request
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 
+import homograph_engine
+import idna_engine
+
 # ============================================================
 # KONFIGURASI
 # ============================================================
 load_dotenv()
 
-APP_VERSION = "1.6.0-research-candidate"
+APP_VERSION = "2.1.0-homograph-core"
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
 
 VT_API_KEY = os.getenv("VT_API_KEY")
 RATE_LIMIT_STORAGE_URI = os.getenv("RATE_LIMIT_STORAGE_URI", "memory://")
-EXPERIMENT_ID = os.getenv("EXPERIMENT_ID", "phishlab-final-candidate")
+EXPERIMENT_ID = os.getenv("EXPERIMENT_ID", "phishlab-homograph-exp-001")
 
 limiter = Limiter(
     key_func=get_remote_address,
@@ -49,32 +53,29 @@ logging.basicConfig(
     format="%(asctime)s - %(levelname)s - %(message)s",
 )
 
-# Referensi domain/brand yang ingin dilindungi dari impersonation.
-# BUKAN whitelist keamanan dan BUKAN daftar semua domain aman di internet.
-# Domain yang tidak ada di sini tidak mendapat penalti.
-PROTECTED_DOMAINS = {
-    "google.com",
-    "facebook.com",
-    "instagram.com",
-    "klikbca.com",
-    "bni.co.id",
-    "tokopedia.com",
-    "apple.com",
-    "microsoft.com",
-    "github.com",
-    "twitter.com",
-    "umi.ac.id",
-    "paypal.com",
-    "whatsapp.com",
-    "amazon.com",
-    "netflix.com",
-    "linkedin.com",
-    "yahoo.com",
-    "dropbox.com",
-    "adobe.com",
-    "office.com",
-    "microsoftonline.com",
-}
+# Referensi domain/brand untuk eksperimen impersonation/homograph.
+# Sumber disimpan di CSV agar versi dataset dapat dibekukan dan diaudit.
+BASE_DIR = Path(__file__).resolve().parent
+PROTECTED_BRANDS_PATH = BASE_DIR / "data" / "protected_brands.csv"
+
+def load_protected_brands(path=PROTECTED_BRANDS_PATH):
+    records = []
+    with Path(path).open("r", encoding="utf-8-sig", newline="") as handle:
+        for row in csv.DictReader(handle):
+            domain = (row.get("official_domain") or "").strip().lower()
+            if not domain:
+                continue
+            records.append({
+                "brand": (row.get("brand") or domain).strip(),
+                "official_domain": domain,
+                "category": (row.get("category") or "unknown").strip(),
+            })
+    if not records:
+        raise RuntimeError("data/protected_brands.csv tidak berisi domain referensi.")
+    return records
+
+PROTECTED_BRANDS = load_protected_brands()
+PROTECTED_DOMAINS = {item["official_domain"] for item in PROTECTED_BRANDS}
 
 # Domain penyingkat yang umum. Daftar ini tidak menentukan bahwa domain
 # berbahaya; hanya memaksa resolusi redirect secara lebih ketat sebelum
@@ -94,23 +95,7 @@ SHORTENER_DOMAINS = {
     "rb.gy",
 }
 
-# Karakter Unicode yang sering menyerupai karakter Latin. Ini bukan daftar
-# Unicode confusable lengkap, tetapi cukup untuk membentuk visual skeleton
-# terhadap pola homograph umum tanpa dependency tambahan.
-VISUAL_CONFUSABLES = {
-    ord("а"): "a", ord("А"): "a", ord("ɑ"): "a", ord("α"): "a",
-    ord("е"): "e", ord("Е"): "e", ord("ε"): "e",
-    ord("о"): "o", ord("О"): "o", ord("ο"): "o",
-    ord("р"): "p", ord("Р"): "p", ord("ρ"): "p",
-    ord("с"): "c", ord("С"): "c", ord("ϲ"): "c",
-    ord("х"): "x", ord("Х"): "x", ord("χ"): "x",
-    ord("у"): "y", ord("У"): "y", ord("γ"): "y",
-    ord("і"): "i", ord("І"): "i", ord("ι"): "i",
-    ord("ј"): "j", ord("Ј"): "j",
-    ord("ӏ"): "l", ord("Ӏ"): "l", ord("ⅼ"): "l",
-    ord("ԁ"): "d", ord("ԛ"): "q", ord("Ь"): "b", ord("Ꮟ"): "b",
-    ord("0"): "o", ord("1"): "l", ord("3"): "e", ord("5"): "s", ord("7"): "t",
-}
+# Unicode confusable mapping dibaca dari data resmi UTS #39 melalui homograph_engine.py.
 
 ALLOWED_SCHEMES = {"http", "https"}
 ALLOWED_PORTS = {80, 443}
@@ -120,7 +105,8 @@ MAX_BATCH_FILE_BYTES = 1 * 1024 * 1024
 MAX_BATCH_URLS = int(os.getenv("MAX_BATCH_URLS", "2000"))
 BATCH_URL_HEADER_NAMES = {"url", "link", "target_url", "target", "website", "uri"}
 BATCH_METADATA_COLUMNS = {
-    "ground_truth", "label", "category", "source", "attack_type", "dataset_split"
+    "ground_truth", "label", "brand", "category", "source", "attack_type", "dataset_split",
+    "family_id", "synthetic", "reserved_tld", "representation"
 }
 BLOCKED_HOSTNAMES = {"localhost", "localhost.localdomain"}
 REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
@@ -156,6 +142,14 @@ EXPERIMENT_CONFIG = {
         "exact_domain_impact": 85,
         "brand_token_impact": 55,
     },
+    "homograph": {
+        "unicode_skeleton_exact_impact": 90,
+        "whole_script_exact_impact": 90,
+        "mixed_script_review_impact": 15,
+        "punycode_review_impact": 10,
+        "exact_brand_tld_mismatch_impact": 35,
+        "tld_mismatch_minimum_status": "PERINGATAN",
+    },
     "domain_age": {
         "young_domain_days": 30,
         "young_domain_impact": 50,
@@ -179,8 +173,23 @@ EXPERIMENT_CONFIG = {
     },
 }
 
+UNICODE_METADATA = homograph_engine.metadata()
+IDNA_METADATA = idna_engine.metadata()
+
+def _research_fingerprint_payload():
+    brand_bytes = PROTECTED_BRANDS_PATH.read_bytes()
+    return {
+        "engine_version": APP_VERSION,
+        "experiment_config": EXPERIMENT_CONFIG,
+        "protected_brands_sha256": hashlib.sha256(brand_bytes).hexdigest(),
+        "protected_domains": sorted(PROTECTED_DOMAINS),
+        "shortener_domains": sorted(SHORTENER_DOMAINS),
+        "unicode": UNICODE_METADATA,
+        "idna": IDNA_METADATA,
+    }
+
 CONFIG_FINGERPRINT = hashlib.sha256(
-    json.dumps(EXPERIMENT_CONFIG, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    json.dumps(_research_fingerprint_payload(), sort_keys=True, separators=(",", ":")).encode("utf-8")
 ).hexdigest()[:16]
 
 TLD_EXTRACTOR = tldextract.TLDExtract(suffix_list_urls=())
@@ -291,6 +300,7 @@ def build_result(
     redirect_chain,
     signals,
     decision_path,
+    homograph_summary=None,
 ):
     """
     Menjaga kompatibilitas API lama (status + message), sambil menambahkan
@@ -307,6 +317,39 @@ def build_result(
     domain_parts = extract_domain_parts(hostname) if hostname else {
         "unicode_hostname": "", "subdomain": "", "domain": "", "suffix": ""
     }
+
+    signal_by_code = {signal.get("code"): signal for signal in signals}
+    redirect_signal = signal_by_code.get("REDIRECT_CHECK") or signal_by_code.get("REDIRECT_CHAIN")
+    vt_signal = signal_by_code.get("VIRUSTOTAL_REPUTATION")
+    whois_signal = signal_by_code.get("DOMAIN_AGE")
+    evidence_coverage = {
+        "unicode_local": True,
+        "domain_structure": bool(root_domain),
+        "redirect": bool(redirect_signal and redirect_signal.get("level") != "unknown"),
+        "virustotal": bool(
+            vt_signal
+            and vt_signal.get("level") != "unknown"
+            and (vt_signal.get("details") or {}).get("state") == "REPORT_FOUND"
+        ),
+        "whois": bool(whois_signal and whois_signal.get("level") != "unknown"),
+    }
+    external_complete = sum(
+        int(evidence_coverage[key]) for key in ("redirect", "virustotal", "whois")
+    )
+    if external_complete == 3:
+        analysis_state = "COMPLETE"
+    elif external_complete >= 1:
+        analysis_state = "PARTIAL"
+    else:
+        analysis_state = "DEGRADED"
+
+    homograph_summary = homograph_summary or {
+        "detected": False,
+        "homograph_score": 0,
+        "homograph_type": None,
+        "matched_brand": None,
+    }
+
     return {
         "status": status,
         "message": status_message(status),
@@ -315,11 +358,15 @@ def build_result(
         "config_fingerprint": CONFIG_FINGERPRINT,
         "risk_score": score,
         "risk_label": risk_label(score),
+        "analysis_state": analysis_state,
+        "evidence_coverage": evidence_coverage,
+        "homograph": homograph_summary,
         "metadata": {
             "normalized_url": normalized_url,
             "final_url": final_url,
             "hostname": hostname,
             "unicode_hostname": domain_parts.get("unicode_hostname", ""),
+            "idna": idna_engine.process_hostname(hostname) if hostname else None,
             "subdomain": domain_parts.get("subdomain", ""),
             "domain": domain_parts.get("domain", ""),
             "suffix": domain_parts.get("suffix", ""),
@@ -329,6 +376,7 @@ def build_result(
         "explainability": {
             "method": "rule-based explanation trace",
             "experiment_config_fingerprint": CONFIG_FINGERPRINT,
+            "unicode_security": UNICODE_METADATA,
             "score_note": (
                 "Risk score adalah skor heuristik untuk membantu interpretasi "
                 "aturan, bukan probabilitas bahwa URL pasti phishing."
@@ -499,6 +547,12 @@ def compact_batch_result(input_url, result):
         "status": result.get("status"),
         "risk_score": result.get("risk_score"),
         "risk_label": result.get("risk_label"),
+        "analysis_state": result.get("analysis_state"),
+        "evidence_coverage": result.get("evidence_coverage", {}),
+        "homograph_detected": (result.get("homograph") or {}).get("detected", False),
+        "homograph_score": (result.get("homograph") or {}).get("homograph_score", 0),
+        "homograph_type": (result.get("homograph") or {}).get("homograph_type"),
+        "matched_brand": (result.get("homograph") or {}).get("matched_brand"),
         "normalized_url": metadata.get("normalized_url"),
         "final_url": metadata.get("final_url"),
         "root_domain": metadata.get("root_domain"),
@@ -533,26 +587,24 @@ def is_homograph_hostname(hostname):
 
 
 def decode_idna_hostname(hostname):
-    """Decode hostname ASCII/Punycode ke Unicode untuk analisis visual."""
+    """Decode hostname through the IDNA2008/UTS #46 research engine."""
     if not hostname:
         return ""
-    hostname = hostname.rstrip(".").lower()
-    try:
-        return hostname.encode("ascii").decode("idna").lower()
-    except (UnicodeError, UnicodeEncodeError):
-        return hostname
+    return idna_engine.to_unicode(hostname).casefold()
 
 
 def visual_skeleton(value):
-    """
-    Membuat representasi visual sederhana untuk membandingkan karakter yang
-    tampak mirip (Cyrillic/Greek/angka) dengan karakter Latin.
+    """Representasi pembanding berbasis UTS #39 internalSkeleton Unicode 17.0.0.
+
+    Untuk kompatibilitas metrik lama, combining marks dihapus setelah skeleton
+    dan karakter label umum dipertahankan. Detail UTS #39 mentah tersedia lewat
+    homograph_engine.uts39_internal_skeleton().
     """
     if not value:
         return ""
-    normalized = unicodedata.normalize("NFKD", value).casefold().translate(VISUAL_CONFUSABLES)
+    normalized = homograph_engine.uts39_internal_skeleton(value)
     normalized = "".join(ch for ch in normalized if not unicodedata.combining(ch))
-    return re.sub(r"[^a-z0-9.-]", "", normalized)
+    return normalized.casefold()
 
 
 def extract_domain_parts(hostname):
@@ -800,10 +852,11 @@ def normalize_url(raw_url):
         ipaddress.ip_address(original_hostname)
         ascii_hostname = original_hostname
     except ValueError:
-        try:
-            ascii_hostname = original_hostname.encode("idna").decode("ascii")
-        except UnicodeError as error:
-            raise ValueError("Nama domain tidak valid.") from error
+        idna_result = idna_engine.process_hostname(original_hostname)
+        if not idna_result["valid"]:
+            detail = idna_result["errors"][0]["error"] if idna_result["errors"] else "IDNA invalid"
+            raise ValueError(f"Nama domain tidak valid menurut IDNA2008/UTS #46: {detail}")
+        ascii_hostname = idna_result["ascii_hostname"]
 
     # Penting: hostname punycode dikembalikan ke analyzer TANPA melakukan
     # request jaringan. Analyzer kemudian dapat menjelaskan alasan blokir.
@@ -1154,18 +1207,252 @@ def closest_visual_brand(hostname):
     return max(matches, key=lambda item: item["metrics"]["score"]) if matches else None
 
 
+def closest_homograph_brand(hostname):
+    """Cari reference brand terbaik dengan UTS #39 skeleton + legacy visual metric."""
+    parts = extract_domain_parts(hostname)
+    if not parts["domain"]:
+        return None
+
+    candidate_label = decode_idna_hostname(parts["domain"])
+    punycode = is_homograph_hostname(hostname)
+    matches = []
+    for record in PROTECTED_BRANDS:
+        protected_domain = record["official_domain"]
+        protected_parts = extract_domain_parts(protected_domain)
+        reference_label = decode_idna_hostname(protected_parts["domain"])
+        unicode_analysis = homograph_engine.classify_confusable(
+            candidate_label, reference_label, punycode=punycode
+        )
+        visual_metrics = visual_distance(candidate_label, reference_label)
+        suffix_match = bool(parts["suffix"] and parts["suffix"] == protected_parts["suffix"])
+        exact_label = candidate_label.casefold() == reference_label.casefold()
+        rank = (
+            2 if unicode_analysis["skeleton_match"] and candidate_label.casefold() != reference_label.casefold() else 0,
+            1 if exact_label else 0,
+            visual_metrics["score"],
+        )
+        matches.append({
+            "rank": rank,
+            "brand": record["brand"],
+            "category": record["category"],
+            "protected_domain": protected_domain,
+            "candidate_label": candidate_label,
+            "reference_label": reference_label,
+            "suffix_match": suffix_match,
+            "exact_label": exact_label,
+            "punycode": punycode,
+            "unicode": unicode_analysis,
+            "visual": visual_metrics,
+        })
+    return max(matches, key=lambda item: item["rank"]) if matches else None
+
+
+def make_homograph_summary(match):
+    if not match:
+        return {
+            "detected": False,
+            "homograph_score": 0,
+            "homograph_type": None,
+            "matched_brand": None,
+        }
+    unicode_analysis = match["unicode"]
+    confusable = unicode_analysis.get("confusable_class")
+    attack_type = unicode_analysis.get("attack_type")
+    detected = bool(confusable)
+    if detected and unicode_analysis.get("skeleton_match"):
+        homograph_score = 100
+    elif match.get("punycode") and unicode_analysis["candidate_profile"].get("mixed_script"):
+        homograph_score = min(75, int(round(match["visual"]["score"])))
+    elif match.get("punycode"):
+        homograph_score = min(50, int(round(match["visual"]["score"])))
+    else:
+        homograph_score = 0
+    return {
+        "detected": detected,
+        "homograph_score": homograph_score,
+        "homograph_type": attack_type if detected else None,
+        "confusable_class": confusable,
+        "matched_brand": match["brand"],
+        "matched_domain": match["protected_domain"],
+        "candidate_label": match["candidate_label"],
+        "reference_label": match["reference_label"],
+        "candidate_skeleton": unicode_analysis["candidate_skeleton"],
+        "reference_skeleton": unicode_analysis["reference_skeleton"],
+        "scripts": unicode_analysis["candidate_profile"]["scripts"],
+        "resolved_script_set": unicode_analysis["candidate_profile"].get("resolved_script_set", []),
+        "mixed_script": unicode_analysis["candidate_profile"]["mixed_script"],
+        "contains_non_ascii": unicode_analysis["candidate_profile"]["contains_non_ascii"],
+        "suffix_match": match["suffix_match"],
+        "visual_score": match["visual"]["score"],
+        "character_evidence": unicode_analysis["character_evidence"] if detected else [],
+    }
+
+
+SPECIAL_RESEARCH_SUFFIXES = {"test", "example", "invalid", "localhost"}
+
+
+def _offline_domain_parts(ascii_hostname):
+    """Domain split for network-free research targets, including reserved .test."""
+    parts = extract_domain_parts(ascii_hostname)
+    labels = [label for label in (ascii_hostname or "").rstrip(".").split(".") if label]
+    if (not parts.get("suffix")) and len(labels) >= 2 and labels[-1] in SPECIAL_RESEARCH_SUFFIXES:
+        domain = labels[-2]
+        suffix = labels[-1]
+        subdomain = ".".join(labels[:-2])
+        return {
+            "hostname": ascii_hostname,
+            "unicode_hostname": decode_idna_hostname(ascii_hostname),
+            "subdomain": subdomain,
+            "domain": domain,
+            "suffix": suffix,
+            "root_domain": f"{domain}.{suffix}",
+        }
+    return parts
+
+
+def _core_target_hostname(raw_target):
+    if not isinstance(raw_target, str):
+        raise ValueError("Target harus berupa teks URL atau hostname.")
+    value = raw_target.strip()
+    if not value:
+        raise ValueError("Target diperlukan.")
+    if len(value) > MAX_URL_LENGTH:
+        raise ValueError("Target terlalu panjang.")
+    if any(ord(ch) < 32 for ch in value):
+        raise ValueError("Target mengandung karakter kontrol.")
+    parsed_value = value if "://" in value else f"https://{value}"
+    parsed = urllib.parse.urlsplit(parsed_value)
+    if parsed.scheme.lower() not in ALLOWED_SCHEMES:
+        raise ValueError("Homograph-Core hanya menerima HTTP/HTTPS atau hostname.")
+    if not parsed.hostname:
+        raise ValueError("Hostname tidak valid.")
+    if parsed.username or parsed.password:
+        raise ValueError("Username/password pada URL tidak diizinkan.")
+    try:
+        port = parsed.port
+    except ValueError as error:
+        raise ValueError("Port URL tidak valid.") from error
+    if port is not None and port not in ALLOWED_PORTS:
+        raise ValueError("Hanya port 80/443 yang diterima.")
+    return parsed.hostname.rstrip(".")
+
+
+def analyze_homograph_core(raw_target):
+    """Network-free homograph analysis.
+
+    This mode NEVER performs DNS resolution, HTTP requests, redirect fetching,
+    WHOIS, or VirusTotal calls. It is intended for controlled experiments and
+    safely accepts reserved/non-resolving names such as ``*.test``.
+    """
+    hostname_input = _core_target_hostname(raw_target)
+    idna_result = idna_engine.process_hostname(hostname_input)
+    if not idna_result["valid"]:
+        return {
+            "analysis_mode": "homograph_core",
+            "network_used": False,
+            "external_intelligence_used": False,
+            "classification": "INVALID_IDNA",
+            "phishing_verdict": None,
+            "homograph_detected": False,
+            "homograph_score": 0,
+            "input": raw_target,
+            "idna": idna_result,
+            "unicode_security": UNICODE_METADATA,
+            "engine_version": APP_VERSION,
+            "experiment_id": EXPERIMENT_ID,
+            "config_fingerprint": CONFIG_FINGERPRINT,
+        }
+
+    ascii_hostname = idna_result["ascii_hostname"]
+    parts = _offline_domain_parts(ascii_hostname)
+    candidate_ascii = parts.get("domain") or ascii_hostname.split(".")[0]
+    candidate_label = decode_idna_hostname(candidate_ascii)
+    candidate_suffix = parts.get("suffix") or ""
+    punycode = bool(idna_result.get("punycode"))
+
+    matches = []
+    for record in PROTECTED_BRANDS:
+        protected_domain = record["official_domain"]
+        protected_parts = extract_domain_parts(protected_domain)
+        reference_label = decode_idna_hostname(protected_parts["domain"])
+        unicode_analysis = homograph_engine.classify_confusable(
+            candidate_label, reference_label, punycode=punycode
+        )
+        visual_metrics = visual_distance(candidate_label, reference_label)
+        suffix_match = bool(candidate_suffix and candidate_suffix == protected_parts["suffix"])
+        exact_label = candidate_label.casefold() == reference_label.casefold()
+        rank = (
+            2 if unicode_analysis["skeleton_match"] and not exact_label else 0,
+            1 if exact_label else 0,
+            visual_metrics["score"],
+        )
+        matches.append({
+            "rank": rank,
+            "brand": record["brand"],
+            "category": record["category"],
+            "protected_domain": protected_domain,
+            "candidate_label": candidate_label,
+            "reference_label": reference_label,
+            "suffix_match": suffix_match,
+            "exact_label": exact_label,
+            "punycode": punycode,
+            "unicode": unicode_analysis,
+            "visual": visual_metrics,
+        })
+
+    best = max(matches, key=lambda item: item["rank"]) if matches else None
+    summary = make_homograph_summary(best)
+    profile = homograph_engine.unicode_profile(candidate_label)
+
+    if summary.get("detected"):
+        classification = "HOMOGRAPH_CONFUSABLE"
+    elif profile.get("mixed_script") or punycode:
+        classification = "REVIEW"
+    else:
+        classification = "NO_HOMOGRAPH"
+
+    return {
+        "analysis_mode": "homograph_core",
+        "network_used": False,
+        "external_intelligence_used": False,
+        "classification": classification,
+        # Deliberately null: string confusability is not itself proof of phishing.
+        "phishing_verdict": None,
+        "homograph_detected": bool(summary.get("detected")),
+        "homograph_score": summary.get("homograph_score", 0),
+        "input": raw_target,
+        "hostname": ascii_hostname,
+        "unicode_hostname": idna_result["unicode_hostname"],
+        "domain_parts": parts,
+        "candidate_label": candidate_label,
+        "idna": idna_result,
+        "unicode_profile": profile,
+        "homograph": summary,
+        "unicode_security": UNICODE_METADATA,
+        "idna_metadata": IDNA_METADATA,
+        "engine_version": APP_VERSION,
+        "experiment_id": EXPERIMENT_ID,
+        "config_fingerprint": CONFIG_FINGERPRINT,
+        "research_note": (
+            "Homograph-Core mengukur confusability/impersonation secara lokal. "
+            "Hasil ini bukan probabilitas atau bukti tunggal bahwa situs adalah phishing."
+        ),
+    }
+
+
 # ============================================================
 # ANALISIS + EXPLAINABILITY
 # ============================================================
 def analyze_url(url):
     """
-    Pipeline PhishLab v1.4:
+    Pipeline PhishLab v2.0 homograph research:
     1. Normalize + SSRF validation.
     2. Resolve redirect terlebih dahulu (HEAD; GET fallback untuk shortener).
     3. Pisahkan subdomain/domain/suffix dengan tldextract.
     4. Analisis subdomain impersonation.
-    5. Decode Punycode + Visual Distance (Levenshtein + Jaro-Winkler).
-    6. Reputasi VirusTotal, protected-domain reference, dan umur domain.
+    5. Decode Punycode + Unicode script + UTS #39 internalSkeleton.
+    6. Visual Distance baseline (Levenshtein + Jaro-Winkler).
+    7. Reputasi VirusTotal, protected-domain reference, dan umur domain.
 
     Risk score tetap heuristik dan bukan probabilitas statistik.
     """
@@ -1359,6 +1646,122 @@ def analyze_url(url):
         decision_path.append("Subdomain impersonation: tidak ditemukan indikator kuat.")
 
     # --------------------------------------------------------
+    # 4) Unicode/IDN Homograph Engine (UTS #39 internalSkeleton).
+    # --------------------------------------------------------
+    homograph_match = closest_homograph_brand(hostname)
+    homograph_summary = make_homograph_summary(homograph_match)
+    homograph_cfg = EXPERIMENT_CONFIG["homograph"]
+
+    if homograph_match:
+        unicode_analysis = homograph_match["unicode"]
+        candidate_profile = unicode_analysis["candidate_profile"]
+        add_signal(
+            signals,
+            "UNICODE_SCRIPT_PROFILE",
+            "Profil script Unicode",
+            "info",
+            0,
+            (
+                f"label='{homograph_match['candidate_label']}', scripts={candidate_profile['scripts'] or ['Common']}, "
+                f"mixed_script={candidate_profile['mixed_script']}, non_ascii={candidate_profile['contains_non_ascii']}."
+            ),
+            (
+                "Script Unicode dianalisis terpisah dari reputasi domain. Mixed-script adalah indikator konteks, "
+                "bukan bukti phishing secara otomatis."
+            ),
+            source="Unicode-17.0.0",
+            details=candidate_profile,
+        )
+
+        confusable_class = unicode_analysis.get("confusable_class")
+        if confusable_class:
+            impact = (
+                homograph_cfg["whole_script_exact_impact"]
+                if confusable_class == "WHOLE_SCRIPT_CONFUSABLE"
+                else homograph_cfg["unicode_skeleton_exact_impact"]
+            )
+            score += impact
+            local_minimum_status = "BAHAYA"
+            add_signal(
+                signals,
+                "HOMOGRAPH_CONFUSABLE",
+                "Unicode homograph/confusable terdeteksi",
+                "critical",
+                impact,
+                (
+                    f"candidate='{homograph_match['candidate_label']}', brand='{homograph_match['reference_label']}', "
+                    f"class={confusable_class}, skeleton_match=true, scripts={candidate_profile['scripts']}."
+                ),
+                (
+                    "Label kandidat dan merek referensi menghasilkan skeleton UTS #39 yang sama setelah case-folding. "
+                    "Perbedaan karakter dijelaskan pada character_evidence sehingga keputusan dapat diaudit."
+                ),
+                source="Unicode-UTS39",
+                details={
+                    "matched_brand": homograph_match["brand"],
+                    "matched_domain": homograph_match["protected_domain"],
+                    "attack_type": unicode_analysis.get("attack_type"),
+                    "confusable_class": confusable_class,
+                    "candidate_skeleton": unicode_analysis["candidate_skeleton"],
+                    "reference_skeleton": unicode_analysis["reference_skeleton"],
+                    "suffix_match": homograph_match["suffix_match"],
+                    "character_evidence": unicode_analysis["character_evidence"],
+                    "unicode_security": UNICODE_METADATA,
+                },
+            )
+            decision_path.append(
+                f"UTS #39: {confusable_class} terhadap {homograph_match['protected_domain']}; minimum status = BAHAYA."
+            )
+        elif homograph_match["exact_label"] and not homograph_match["suffix_match"]:
+            impact = homograph_cfg["exact_brand_tld_mismatch_impact"]
+            score += impact
+            if local_minimum_status not in {"BAHAYA", "MENCURIGAKAN"}:
+                local_minimum_status = homograph_cfg["tld_mismatch_minimum_status"]
+            add_signal(
+                signals,
+                "BRAND_TLD_MISMATCH",
+                "Label merek sama pada TLD berbeda",
+                "warning",
+                impact,
+                (
+                    f"label='{homograph_match['candidate_label']}' sama dengan brand '{homograph_match['reference_label']}', "
+                    f"tetapi suffix '{parts['suffix']}' berbeda dari domain resmi '{homograph_match['protected_domain']}'."
+                ),
+                (
+                    "Kecocokan label pada TLD berbeda tidak otomatis diklasifikasikan sebagai phishing. "
+                    "Signal ini membutuhkan konteks tambahan seperti Unicode confusable, reputasi, umur domain, atau redirect."
+                ),
+                details={
+                    "matched_brand": homograph_match["brand"],
+                    "matched_domain": homograph_match["protected_domain"],
+                    "suffix_match": False,
+                },
+            )
+            decision_path.append("Exact brand label dengan TLD berbeda: minimum status = PERINGATAN, bukan BAHAYA otomatis.")
+        elif candidate_profile["mixed_script"] and homograph_match["visual"]["score"] >= 70:
+            impact = homograph_cfg["mixed_script_review_impact"]
+            score += impact
+            if local_minimum_status is None:
+                local_minimum_status = "PERINGATAN"
+            add_signal(
+                signals,
+                "MIXED_SCRIPT_REVIEW",
+                "Mixed-script memerlukan verifikasi",
+                "warning",
+                impact,
+                (
+                    f"scripts={candidate_profile['scripts']}, closest_brand={homograph_match['protected_domain']}, "
+                    f"visual_score={homograph_match['visual']['score']}/100."
+                ),
+                (
+                    "Mixed-script saja tidak cukup untuk menetapkan phishing, tetapi kombinasi dengan kemiripan brand "
+                    "menjadi indikator yang layak ditinjau."
+                ),
+                source="Unicode-17.0.0",
+            )
+            decision_path.append("Mixed-script dengan kemiripan brand terdeteksi; minimum status = PERINGATAN.")
+
+    # --------------------------------------------------------
     # 4) Punycode + Visual Distance Score.
     #    Bandingkan registrable label dengan protected brands.
     # --------------------------------------------------------
@@ -1392,83 +1795,115 @@ def analyze_url(url):
             )
             decision_path.append("Visual Distance: exact match dengan domain terlindungi.")
         else:
-            # Threshold kuat: punycode/confusable/typo sangat dekat terhadap brand.
-            critical_visual = (
-                visual_score >= visual_cfg["critical_score"]
-                or (
-                    lev_distance is not None
-                    and lev_distance <= visual_cfg["critical_levenshtein_max"]
-                    and visual_score >= visual_cfg["critical_with_lev_score"]
-                )
-            )
-            suspicious_visual = (
-                visual_score >= visual_cfg["suspicious_score"]
-                or (
-                    lev_distance is not None
-                    and lev_distance <= visual_cfg["suspicious_levenshtein_max"]
-                    and visual_score >= visual_cfg["suspicious_with_lev_score"]
-                )
+            homograph_confusable = bool(homograph_summary.get("detected"))
+            exact_brand_tld_mismatch = bool(
+                homograph_match
+                and homograph_match.get("exact_label")
+                and not homograph_match.get("suffix_match")
             )
 
-            if critical_visual:
-                impact = (
-                    visual_cfg["critical_impact_punycode"]
-                    if is_punycode
-                    else visual_cfg["critical_impact_plain"]
-                )
-                score += impact
-                local_minimum_status = "BAHAYA"
+            # Unicode confusable exact dan exact-label/TLD-mismatch sudah ditangani
+            # oleh rule khusus agar Visual Distance tidak melakukan double counting.
+            if homograph_confusable:
                 add_signal(
                     signals,
                     "VISUAL_DISTANCE_SCORE",
                     "Visual Distance Score",
-                    "critical",
-                    impact,
+                    "info",
+                    0,
                     evidence,
-                    (
-                        "Setelah Punycode didekode dan karakter confusable dinormalisasi, domain sangat mirip "
-                        "dengan merek/domain terlindungi. Kombinasi Levenshtein dan Jaro-Winkler mengaktifkan rule kritis."
-                    ),
+                    "Kemiripan visual dicatat sebagai bukti pendukung; keputusan homograph utama berasal dari UTS #39 skeleton.",
                 )
-                decision_path.append(
-                    f"Visual Distance sangat tinggi terhadap {closest_domain}; minimum status = BAHAYA."
-                )
-            elif suspicious_visual:
-                score += visual_cfg["suspicious_impact"]
-                if local_minimum_status != "BAHAYA":
-                    local_minimum_status = "MENCURIGAKAN"
+                decision_path.append("Visual Distance dicatat tanpa impact karena UTS #39 confusable sudah aktif.")
+            elif exact_brand_tld_mismatch:
                 add_signal(
                     signals,
                     "VISUAL_DISTANCE_SCORE",
                     "Visual Distance Score",
-                    "warning",
-                    visual_cfg["suspicious_impact"],
+                    "info",
+                    0,
                     evidence,
-                    (
-                        "Domain cukup mirip dengan domain terlindungi sehingga ditandai untuk verifikasi tambahan, "
-                        "meskipun belum mencapai ambang kritis."
-                    ),
+                    "Label identik tetapi TLD berbeda ditangani oleh BRAND_TLD_MISMATCH; tidak dinaikkan menjadi critical hanya oleh similarity.",
                 )
-                decision_path.append(
-                    f"Visual Distance tinggi terhadap {closest_domain}; minimum status = MENCURIGAKAN."
-                )
+                decision_path.append("Visual Distance exact-label/TLD-mismatch tidak mengaktifkan rule critical.")
             else:
-                add_signal(
-                    signals,
-                    "VISUAL_DISTANCE_SCORE",
-                    "Visual Distance Score",
-                    "info" if is_punycode else "pass",
-                    visual_cfg["punycode_low_similarity_impact"] if is_punycode else 0,
-                    evidence,
-                    (
-                        "Punycode ada tetapi tidak cukup mirip dengan domain terlindungi."
-                        if is_punycode
-                        else "Tidak ditemukan kemiripan visual yang melewati ambang risiko."
-                    ),
+                critical_visual = (
+                    visual_score >= visual_cfg["critical_score"]
+                    or (
+                        lev_distance is not None
+                        and lev_distance <= visual_cfg["critical_levenshtein_max"]
+                        and visual_score >= visual_cfg["critical_with_lev_score"]
+                    )
                 )
-                if is_punycode:
-                    score += visual_cfg["punycode_low_similarity_impact"]
-                decision_path.append("Visual Distance berada di bawah ambang phishing.")
+                suspicious_visual = (
+                    visual_score >= visual_cfg["suspicious_score"]
+                    or (
+                        lev_distance is not None
+                        and lev_distance <= visual_cfg["suspicious_levenshtein_max"]
+                        and visual_score >= visual_cfg["suspicious_with_lev_score"]
+                    )
+                )
+
+                if critical_visual:
+                    impact = (
+                        visual_cfg["critical_impact_punycode"]
+                        if is_punycode
+                        else visual_cfg["critical_impact_plain"]
+                    )
+                    score += impact
+                    local_minimum_status = "BAHAYA"
+                    add_signal(
+                        signals,
+                        "VISUAL_DISTANCE_SCORE",
+                        "Visual Distance Score",
+                        "critical",
+                        impact,
+                        evidence,
+                        (
+                            "Domain sangat mirip dengan merek/domain terlindungi menurut "
+                            "Levenshtein dan Jaro-Winkler. Rule ini terutama menjadi baseline ASCII/typosquatting; "
+                            "Unicode confusable exact ditangani UTS #39."
+                        ),
+                    )
+                    decision_path.append(
+                        f"Visual Distance sangat tinggi terhadap {closest_domain}; minimum status = BAHAYA."
+                    )
+                elif suspicious_visual:
+                    score += visual_cfg["suspicious_impact"]
+                    if local_minimum_status != "BAHAYA":
+                        local_minimum_status = "MENCURIGAKAN"
+                    add_signal(
+                        signals,
+                        "VISUAL_DISTANCE_SCORE",
+                        "Visual Distance Score",
+                        "warning",
+                        visual_cfg["suspicious_impact"],
+                        evidence,
+                        (
+                            "Domain cukup mirip dengan domain terlindungi sehingga ditandai untuk verifikasi tambahan, "
+                            "meskipun belum mencapai ambang kritis."
+                        ),
+                    )
+                    decision_path.append(
+                        f"Visual Distance tinggi terhadap {closest_domain}; minimum status = MENCURIGAKAN."
+                    )
+                else:
+                    add_signal(
+                        signals,
+                        "VISUAL_DISTANCE_SCORE",
+                        "Visual Distance Score",
+                        "info" if is_punycode else "pass",
+                        visual_cfg["punycode_low_similarity_impact"] if is_punycode else 0,
+                        evidence,
+                        (
+                            "Punycode ada tetapi tidak cukup mirip dengan domain terlindungi."
+                            if is_punycode
+                            else "Tidak ditemukan kemiripan visual yang melewati ambang risiko."
+                        ),
+                    )
+                    if is_punycode:
+                        score += visual_cfg["punycode_low_similarity_impact"]
+                    decision_path.append("Visual Distance berada di bawah ambang phishing.")
 
     if is_punycode:
         decoded = decode_idna_hostname(hostname)
@@ -1668,6 +2103,7 @@ def analyze_url(url):
         redirect_chain,
         signals,
         decision_path,
+        homograph_summary=homograph_summary,
     )
 
 
@@ -1711,7 +2147,11 @@ def experiment_config():
         "config_fingerprint": CONFIG_FINGERPRINT,
         "experiment_config": EXPERIMENT_CONFIG,
         "protected_domains": sorted(PROTECTED_DOMAINS),
+        "protected_brands": PROTECTED_BRANDS,
         "shortener_domains": sorted(SHORTENER_DOMAINS),
+        "unicode_security": UNICODE_METADATA,
+        "idna": IDNA_METADATA,
+        "analysis_modes": ["full", "homograph_core"],
         "runtime": {
             "python": platform.python_version(),
         },
@@ -1758,6 +2198,19 @@ def run_url_scan(raw_url):
     )
     return result
 
+
+
+@app.post("/api/homograph")
+@limiter.limit("60 per minute")
+def homograph_core_api():
+    """Dedicated zero-network endpoint for controlled homograph experiments."""
+    data = request.get_json(silent=True) or {}
+    target = data.get("target", data.get("url", ""))
+    try:
+        result = analyze_homograph_core(target)
+    except ValueError as error:
+        return jsonify({"error": str(error), "error_type": "INVALID_RESEARCH_TARGET"}), 400
+    return jsonify(result), 200
 
 @app.post("/api/check")
 @limiter.limit("10 per minute")
